@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+"""Upgrade installed APT candidates with relaxed dependency pinning."""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+try:
+    import apt
+    import apt_pkg
+except ImportError:
+    sys.exit('Requires python3-apt (install with apt install python3-apt).')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--apply', action='store_true',
+                      help='after simulation, run APT interactively')
+    mode.add_argument('--unattended', action='store_true',
+                      help='install without prompts; only automatic dependencies may be downgraded')
+    mode.add_argument('--unattended-preview', action='store_true',
+                      help='simulate the unattended mode without installing')
+    parser.add_argument('packages', nargs='*',
+                        help='limit to these installed, upgradable packages (default: testing/unstable candidates)')
+    args = parser.parse_args()
+    if apt_pkg.version_compare(apt_pkg.VERSION, '3.0') < 0:
+        parser.error('APT 3.0 or newer is required for the relaxed-pinning solver')
+    automatic = args.unattended or args.unattended_preview
+    if args.unattended and os.geteuid() != 0:
+        parser.error('--unattended requires root')
+    if automatic and args.packages:
+        parser.error('unattended mode always uses the standard candidate filter')
+    cache = apt.Cache()
+    holds = set(subprocess.check_output(['/usr/bin/apt-mark', 'showhold'],
+                                        text=True).splitlines())
+    if args.packages:
+        try:
+            packages = [cache[name] for name in args.packages]
+        except KeyError as exc:
+            parser.error(f'unknown package: {exc}')
+        for p in packages:
+            if not p.is_installed:
+                parser.error(f'{p.fullname} is not installed')
+    else:
+        # Stable/security upgrades remain the job of ordinary apt upgrade.
+        # The installed version may have vanished from its original archive,
+        # so use the upgrade candidate rather than guessing its provenance.
+        packages = [p for p in cache if p.is_upgradable and any(
+            o.origin == 'Debian' and o.archive in ('testing', 'unstable')
+            for o in p.candidate.origins)]
+    targets = sorted({p.fullname: p for p in packages
+                      if p.is_installed and p.is_upgradable
+                      and p.name not in holds and p.fullname not in holds}.values(),
+                     key=lambda p: p.fullname)
+    if not targets:
+        print('No selected installed packages have upgrades under your current pins.')
+        return 0
+    # satisfy avoids making existing automatic packages manual just because
+    # they are named as upgrade targets.
+    relations = [f'{p.name if p.installed.architecture == "all" else p.fullname}'
+                 f' (= {p.candidate.version})' for p in targets]
+    # Pin manual installations to their current version or newer, and
+    # holds to their exact current version, in the actual transaction.
+    # This protects them even if APT recalculates after the preview.
+    installed = {p.fullname: p for p in cache if p.is_installed}
+    for p in installed.values():
+        held = p.name in holds or p.fullname in holds
+        if held or not p.is_auto_installed:
+            name = p.name if p.installed.architecture == 'all' else p.fullname
+            operator = '=' if held else '>='
+            relations.append(f'{name} ({operator} {p.installed.version})')
+    command = ['/usr/bin/apt-get', '--no-remove', '--no-install-recommends',
+               '-o', 'APT::Get::Assume-Yes=false', '-o', 'APT::Solver=3.0', '-o', 'APT::Solver::Strict-Pinning=false',
+               'satisfy', *relations]
+    print(f'Resolving {len(targets)} installed upgrade candidates using existing pins.',
+          flush=True)
+    env = dict(os.environ, LC_ALL='C')
+    result = subprocess.run([command[0], '-s', *command[1:]], env=env,
+                            text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT)
+    print(result.stdout, end='')
+    if result.returncode:
+        print('No complete removal-free solution found. Try a smaller package subset.',
+              file=sys.stderr)
+        return result.returncode
+    # Verify the downgrade policy independently of the solver constraints.
+    for line in result.stdout.splitlines():
+        match = re.match(r'^Inst (\S+) \[([^]]+)\] \((\S+)', line)
+        if match and apt_pkg.version_compare(match[3], match[2]) < 0:
+            try:
+                p = cache[match[1]]
+            except KeyError:
+                print(f'Cannot verify downgrade of {match[1]}', file=sys.stderr)
+                return 1
+            if not p.is_auto_installed or p.name in holds or p.fullname in holds:
+                print(f'Refusing downgrade of protected package {match[1]}', file=sys.stderr)
+                return 1
+    if any(line.startswith(('Remv ', 'Purg ')) for line in result.stdout.splitlines()):
+        print('Refusing a transaction containing removals.', file=sys.stderr)
+        return 1
+    print('\nExisting pins are unchanged. Recommended packages are disabled.')
+    if args.unattended:
+        print('Applying removal-free unattended transaction (automatic dependency downgrades only).', flush=True)
+        env['DEBIAN_FRONTEND'] = 'noninteractive'
+        return subprocess.call([command[0], '-y', '-o', 'APT::Get::Allow-Downgrades=true',
+                                '-o', 'APT::Get::Allow-Change-Held-Packages=false',
+                                '-o', 'Dpkg::Options::=--force-confdef',
+                                '-o', 'Dpkg::Options::=--force-confold',
+                                *[('APT::Get::Assume-Yes=true' if part == 'APT::Get::Assume-Yes=false'
+                                   else part) for part in command[1:]]],
+                               env=env)
+    if not args.apply:
+        print('Preview only. To request installation, use --apply.')
+        return 0
+    if not sys.stdin.isatty():
+        print('--apply requires an interactive terminal.', file=sys.stderr)
+        return 1
+    # APT recalculates under its lock and displays its own final confirmation.
+    run = command if os.geteuid() == 0 else ['/usr/bin/sudo', *command]
+    print('APT will now calculate the transaction and ask for confirmation.', flush=True)
+    return subprocess.call(run)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
