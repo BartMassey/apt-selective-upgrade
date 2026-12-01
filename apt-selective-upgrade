@@ -34,13 +34,19 @@ def selected_version(package, stable_versions):
     return package.candidate
 
 
+def permitted_removal(package, holds):
+    return (package.is_installed and package.is_auto_installed
+            and not package.essential
+            and package.name not in holds and package.fullname not in holds)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--apply', action='store_true',
                       help='after simulation, run APT interactively')
     mode.add_argument('--unattended', action='store_true',
-                      help='install without prompts; only automatic dependencies may be downgraded')
+                      help='install without prompts; only automatic dependencies may be removed or downgraded')
     mode.add_argument('--unattended-preview', action='store_true',
                       help='simulate the unattended mode without installing')
     parser.add_argument('packages', nargs='*',
@@ -94,7 +100,7 @@ def main():
     # This protects them even if APT recalculates after the preview.
     for p in installed.values():
         held = p.name in holds or p.fullname in holds
-        if held or not p.is_auto_installed:
+        if held or not p.is_auto_installed or p.essential:
             name = p.name if p.installed.architecture == 'all' else p.fullname
             if held:
                 relations.append(f'{name} (= {p.installed.version})')
@@ -105,7 +111,8 @@ def main():
                 relations.append(' | '.join(f'{name} (= {v})' for v in sorted(allowed)))
             else:
                 relations.append(f'{name} (>= {p.installed.version})')
-    command = ['/usr/bin/apt-get', '--no-remove', '--no-install-recommends',
+    command = ['/usr/bin/apt-get', '--no-install-recommends',
+               '-o', 'APT::Solver::RemoveManual=false', '-o', 'APT::Get::AutomaticRemove=false',
                '-o', 'APT::Get::Assume-Yes=false', '-o', 'APT::Solver=3.0', '-o', 'APT::Solver::Strict-Pinning=false',
                'satisfy', *relations]
     print(f'Resolving {len(targets)} installed upgrade candidates using existing pins.',
@@ -116,7 +123,7 @@ def main():
                             stderr=subprocess.STDOUT)
     print(result.stdout, end='')
     if result.returncode:
-        print('No complete removal-free solution found. Try a smaller package subset.',
+        print('No complete solution respecting the upgrade policy found. Try a smaller package subset.',
               file=sys.stderr)
         return result.returncode
     # Verify the downgrade policy independently of the solver constraints.
@@ -136,12 +143,21 @@ def main():
             if not p.is_auto_installed or p.name in holds or p.fullname in holds:
                 print(f'Refusing downgrade of protected package {match[1]}', file=sys.stderr)
                 return 1
-    if any(line.startswith(('Remv ', 'Purg ')) for line in result.stdout.splitlines()):
-        print('Refusing a transaction containing removals.', file=sys.stderr)
-        return 1
+    for line in result.stdout.splitlines():
+        if not line.startswith(('Remv ', 'Purg ')):
+            continue
+        name = line.split()[1]
+        try:
+            p = cache[name]
+        except KeyError:
+            print(f'Cannot verify removal of {name}', file=sys.stderr)
+            return 1
+        if not permitted_removal(p, holds):
+            print(f'Refusing removal of protected package {name}', file=sys.stderr)
+            return 1
     print('\nExisting pins are unchanged. Recommended packages are disabled.')
     if args.unattended:
-        print('Applying removal-free unattended transaction (automatic dependency downgrades only).', flush=True)
+        print('Applying unattended transaction (automatic dependency removals and downgrades only).', flush=True)
         env['DEBIAN_FRONTEND'] = 'noninteractive'
         return subprocess.call([command[0], '-y', '-o', 'APT::Get::Allow-Downgrades=true',
                                 '-o', 'APT::Get::Allow-Change-Held-Packages=false',

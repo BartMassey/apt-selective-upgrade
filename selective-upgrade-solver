@@ -10,6 +10,9 @@ import apt_pkg
 STOCK = ['/usr/lib/apt/solvers/solver3', '-o', 'APT::Solver=3.0']
 DECISION = re.compile(rb'^\[\d+\] Install:(\S+?)=(\S+) \(', re.M)
 INSTALL = re.compile(rb'^Install: (\d+)$', re.M)
+REMOVAL = re.compile(rb'^(?:Remove|Purge):[ \t]*(.*)$', re.M)
+PROTECT_MANUAL = ['-o', 'APT::Solver::RemoveManual=false',
+                  '-o', 'APT::Get::AutomaticRemove=false']
 STABLE_ARCHIVES = {b'stable', b'stable-security', b'stable-updates'}
 
 
@@ -47,6 +50,9 @@ class Scenario:
         self.candidates = {}
         self.held = set()
         self.automatic = set()
+        self.essential = set()
+        self.forbid_remove = request.get(b'Forbid-Remove') == b'yes'
+        self.installed_ids = {}
         self.ids = {}
         stable = {}
         for block in body.split(b'\n\n'):
@@ -63,6 +69,9 @@ class Scenario:
                 stable.setdefault(name, {})[version] = priority
             if f.get(b'Installed') == b'yes':
                 self.installed[name] = version
+                self.installed_ids[f[b'APT-ID']] = name
+                if f.get(b'Essential') == b'yes':
+                    self.essential.add(name)
                 if f.get(b'APT-Automatic') == b'yes':
                     self.automatic.add(name)
             if f.get(b'Hold') == b'yes':
@@ -91,6 +100,15 @@ class Scenario:
         return (name in self.automatic and name not in self.held
                 and name in self.installed and compare(version, self.installed[name]) < 0)
 
+    def valid_removals(self, output):
+        """Only installed, automatic, non-held, non-essential packages may go."""
+        for identifier in REMOVAL.findall(output):
+            name = self.installed_ids.get(identifier.strip())
+            if (self.forbid_remove or name is None or name not in self.automatic
+                    or name in self.held or name in self.essential):
+                return False
+        return True
+
     def prepare(self, allow_auto, selective=True):
         # Held packages remain exactly installed; manual versions may never
         # be downgraded. On the conservative retry no downgrade is allowed.
@@ -114,8 +132,11 @@ class Scenario:
         lines = self.header.splitlines()
         if selective:
             lines = [line for line in lines if not line.startswith(
-                (b'Install:', b'Forbid-Remove:', b'Strict-Pinning:'))]
-            lines += [b'Install: ' + b' '.join(sorted(self.targets)), b'Forbid-Remove: yes']
+                (b'Install:', b'Strict-Pinning:'))]
+            lines += [b'Install: ' + b' '.join(sorted(self.targets))]
+            # Keep Forbid-Remove from the frontend. Normal upgrade and
+            # --no-remove must still behave as requested; full-upgrade can
+            # replace automatic dependencies when necessary.
         return b'\n'.join(lines) + self.separator + b'\n\n'.join(kept) + b'\n\n'
 
     def complete_solution(self, output, trace):
@@ -125,6 +146,8 @@ class Scenario:
         every reported version change. Otherwise retry without downgrades.
         The real APT frontend still checks the completed dependency solution.
         """
+        if not self.valid_removals(output):
+            return None
         if re.search(rb'backtrack|undoing a single assignment', trace, re.I):
             return None
         chosen = {}
@@ -165,9 +188,10 @@ def compare(a, b):
     return apt_pkg.version_compare(a.decode(), b.decode())
 
 
-def successful(trial):
+def successful(trial, scenario):
     return (trial.returncode == 0
-            and not re.search(rb'^(Error|Remove):', trial.stdout, re.M))
+            and not re.search(rb'^Error:', trial.stdout, re.M)
+            and scenario.valid_removals(trial.stdout))
 
 
 def main():
@@ -179,11 +203,11 @@ def main():
         return subprocess.run(STOCK, input=raw).returncode
     scenario = Scenario(raw)
     if scenario.targets and request.get(b'Forbid-New-Install') != b'yes':
-        command = STOCK + ['-o', 'APT::Solver::Strict-Pinning=false',
+        command = STOCK + PROTECT_MANUAL + ['-o', 'APT::Solver::Strict-Pinning=false',
                            '-o', 'APT::Install-Recommends=false']
         trial = subprocess.run(command + ['-o', 'Debug::APT::Solver=1'],
                                input=scenario.prepare(True), capture_output=True)
-        if successful(trial):
+        if successful(trial, scenario):
             completed = scenario.complete_solution(trial.stdout, trial.stderr)
             if completed is not None:
                 sys.stdout.buffer.write(completed)
@@ -192,14 +216,23 @@ def main():
               file=sys.stderr)
         trial = subprocess.run(command, input=scenario.prepare(False),
                                stdout=subprocess.PIPE)
-        if successful(trial):
+        if successful(trial, scenario):
             sys.stdout.buffer.write(trial.stdout)
             return 0
         print('Selective upgrade unavailable; falling back to ordinary APT solver.',
               file=sys.stderr)
-    # Ordinary upgrade fallback may retain the normal full-upgrade removal
-    # semantics, but it cannot downgrade any installed package.
-    return subprocess.run(STOCK, input=scenario.prepare(False, selective=False)).returncode
+    # Fallback retains full-upgrade's automatic dependency replacements,
+    # but never permits manual/held removals or downgrades.
+    trial = subprocess.run(STOCK + PROTECT_MANUAL,
+                           input=scenario.prepare(False, selective=False),
+                           stdout=subprocess.PIPE)
+    if not scenario.valid_removals(trial.stdout):
+        sys.stdout.buffer.write(
+            b'Error: ERR_PROTECTED_REMOVAL\n'
+            b'Message: Upgrade would remove a manually installed, held, or essential package.\n\n')
+        return 1
+    sys.stdout.buffer.write(trial.stdout)
+    return trial.returncode
 
 
 if __name__ == '__main__':

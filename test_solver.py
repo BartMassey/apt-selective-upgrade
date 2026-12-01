@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import unittest
+import subprocess
 from types import SimpleNamespace
 
 import apt_pkg
@@ -149,6 +150,72 @@ class HelperStableTracking(unittest.TestCase):
         p.is_auto_installed = True
         self.assertFalse(helper.stable_track(p))
         self.assertIs(helper.selected_version(p, []), unstable)
+
+
+class RemovalPolicy(unittest.TestCase):
+    def fixture(self, automatic=True, held=False, essential=False, forbid=False):
+        header = (b'Request: EDSP 0.5\nArchitecture: amd64\nArchitectures: amd64\n'
+                  b'Upgrade-All: yes\nDist-Upgrade: yes\n')
+        if forbid:
+            header += b'Forbid-Remove: yes\n'
+        flags = ['Installed', 'APT-Candidate']
+        if automatic:
+            flags.append('APT-Automatic')
+        if held:
+            flags.append('Hold')
+        if essential:
+            flags.append('Essential')
+        stanzas = [
+            version('app', '1', 1, 'Installed', archive='testing', pin=100)
+            + b'Depends: oldlib\n',
+            version('app', '2', 2, 'APT-Candidate', archive='unstable', pin=440)
+            + b'Depends: newlib\n',
+            version('oldlib', '1', 3, *flags, archive='testing', pin=100),
+            version('newlib', '1', 4, 'APT-Candidate', archive='unstable', pin=440)
+            + b'Conflicts: oldlib\n',
+        ]
+        return header + b'\n' + b'\n'.join(stanzas) + b'\n'
+
+    def test_only_automatic_removals_allowed(self):
+        valid = solver.Scenario(self.fixture())
+        self.assertTrue(valid.valid_removals(b'Remove: 3\n\n'))
+        self.assertFalse(valid.valid_removals(b'Remove: 1\n\n'))
+        self.assertFalse(valid.valid_removals(b'Remove: 999\n\n'))
+        self.assertFalse(valid.valid_removals(b'Remove: invalid\n\n'))
+        for options in ({'automatic': False}, {'held': True}, {'essential': True},
+                        {'forbid': True}):
+            with self.subTest(options=options):
+                s = solver.Scenario(self.fixture(**options))
+                self.assertFalse(s.valid_removals(b'Remove: 3\n\n'))
+
+    def test_stock_solver_replaces_automatic_dependency(self):
+        result = subprocess.run(['./selective-upgrade-solver'],
+                                input=self.fixture(), capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'Install: 2\n', result.stdout)
+        self.assertIn(b'Remove: 3\n', result.stdout)
+        self.assertIn(b'Install: 4\n', result.stdout)
+
+    def test_stock_solver_respects_manual_held_and_no_remove(self):
+        for options in ({'automatic': False}, {'held': True}, {'essential': True},
+                        {'forbid': True}):
+            with self.subTest(options=options):
+                result = subprocess.run(['./selective-upgrade-solver'],
+                    input=self.fixture(**options), capture_output=True)
+                self.assertNotIn(b'Remove: 3\n', result.stdout)
+                self.assertNotIn(b'Install: 2\n', result.stdout)
+
+    def test_helper_removal_policy(self):
+        p = SimpleNamespace(is_installed=True, is_auto_installed=True,
+                            essential=False, name='oldlib', fullname='oldlib:amd64')
+        self.assertTrue(helper.permitted_removal(p, set()))
+        self.assertFalse(helper.permitted_removal(p, {'oldlib'}))
+        self.assertFalse(helper.permitted_removal(p, {'oldlib:amd64'}))
+        p.is_auto_installed = False
+        self.assertFalse(helper.permitted_removal(p, set()))
+        p.is_auto_installed = True
+        p.essential = True
+        self.assertFalse(helper.permitted_removal(p, set()))
 
 
 if __name__ == '__main__':

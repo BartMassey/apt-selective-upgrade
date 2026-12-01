@@ -8,8 +8,78 @@
 - For automatic upgrades: systemd and `unattended-upgrades`.
 
 The project does not add repositories or change APT preferences. Set up
-your sources and pins before using it. See
-[the design and example pinning configuration](DESIGN.md).
+your sources and pins before using it.
+
+## Suggested pinning
+
+For a stable-first mixed Debian system, enable the stable, stable-security,
+stable-updates, testing and unstable repositories in your APT sources.
+Keep stable and its security updates at higher priorities than testing and
+unstable. For example, create `/etc/apt/preferences.d/10-stable-first`
+with the following preferences (merge them into existing pins if needed):
+
+```text
+Package: *
+Pin: release o=Debian,a=stable-security
+Pin-Priority: 990
+
+Package: *
+Pin: release o=Debian,a=stable-updates
+Pin-Priority: 990
+
+Package: *
+Pin: release o=Debian,a=stable
+Pin-Priority: 950
+
+Package: *
+Pin: release o=Debian,a=testing
+Pin-Priority: 450
+
+Package: *
+Pin: release o=Debian,a=unstable
+Pin-Priority: 440
+
+Package: *
+Pin: release o=Debian,a=experimental
+Pin-Priority: -1
+```
+
+These priorities prefer stable for new installations and ordinary upgrades,
+without forcing a downgrade just because stable has an older version.
+Testing is preferred to unstable in this example to limit churn. If you
+want a particular non-stable package to follow unstable instead, give
+that package a higher unstable priority while keeping it below stable:
+
+```text
+Package: PACKAGE
+Pin: release o=Debian,a=unstable
+Pin-Priority: 460
+```
+
+Replace `PACKAGE` with the package name. Favoring unstable globally instead
+would change the candidate policy for automatic dependencies as well as
+manually installed packages. The plugin does not do that automatically.
+
+For manually installed packages, stable tracking takes effect when the
+installed version or a newer version is available in stable, regardless
+of a newer testing or unstable candidate. APT's ordinary candidate policy
+still applies to other packages, with relaxed dependency resolution during
+the selective pass.
+
+Inspect the resulting policy before applying upgrades:
+
+```sh
+sudo apt update
+apt-cache policy
+apt-cache policy PACKAGE
+apt-get -s upgrade
+```
+
+Use release names or codenames in your sources according to whether you
+want to follow Debian's moving stable/testing suites or a particular release.
+The policy identifies stable by the archive (suite) reported by APT.
+
+See [DESIGN.md](DESIGN.md) for details of the resolver and its limitations.
 
 ## Install
 
@@ -84,8 +154,14 @@ startup file. The native solver integration does not require this shortcut.
 
 Use APT's simulation or the standalone helper to review the proposed
 transaction. The selective pass does not install optional recommendations
-or remove packages. If native resolution falls back to ordinary full-upgrade,
-APT may still propose removals; review its final confirmation.
+or request an unrelated autoremove cleanup.
+
+Ordinary `apt upgrade` respects APT's no-removal mode. To resolve package
+transitions that require replacing an automatic dependency, preview
+`apt-get -s dist-upgrade`, then use `sudo apt full-upgrade` if appropriate.
+The standalone and unattended helper also permit automatic dependency
+removals. Manual, held, and essential packages cannot be removed by
+selective upgrades or the native upgrade fallback.
 
 Downgrades are permitted only for packages marked automatic by APT.
 A manually installed package returns to the stable upgrade track once its

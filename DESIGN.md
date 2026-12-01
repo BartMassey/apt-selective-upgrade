@@ -52,11 +52,18 @@ It handles plain upgrade requests that permit new packages and have no
 explicit install or remove requests. It adds existing upgrade candidates to
 the request and relaxes strict pinning for the selective trial. It filters
 lower versions of manually installed packages and alternate versions of
-held packages out of the scenario, and disallows package removals.
+held packages out of the scenario. It disables removal of manual
+packages in the solver and checks every proposed removal against the
+installed automatic marks, holds and essential flags. Automatic dependency
+removals are allowed only when the frontend permits them; ordinary
+`upgrade` and explicit `--no-remove` retain their no-removal semantics.
+
 If the trial fails, a second trial forbids all downgrades; if that fails,
 the original upgrade request goes to the stock solver with downgrade
-alternatives excluded. The normal full-upgrade removal semantics remain
-available in the stock fallback.
+alternatives excluded. The fallback is subject to the same removal
+checks, so a full-upgrade cannot silently remove a manual, held or
+essential package. Explicit ordinary install/remove requests remain
+stock APT operations.
 
 The configuration also sets `APT::Get::Upgrade-Allow-New` so that
 `apt-get upgrade` permits new dependencies in the same way as `apt upgrade`.
@@ -85,14 +92,18 @@ The helper invokes `apt-get satisfy` with exact target versions, rather
 than `apt-get install`, to avoid marking upgrade targets as manual merely
 because they were named as targets. Additional constraints keep manual
 packages at least as new as their installed versions and held packages at
-their exact installed versions. The plan is simulated and checked for
-removals and protected downgrades before installation.
+their exact installed versions. Manual and essential packages are
+constrained to remain installed. The solver may replace automatic
+dependencies; the plan is simulated and checked for protected removals
+and downgrades before installation. The helper explicitly disables
+separate automatic removal of unused packages.
 
 Unattended-upgrades uses Python APT internally rather than EDSP. The
 optional systemd drop-in therefore runs the standalone helper after the
 ordinary daily upgrade service. It uses noninteractive APT, permits
-verified automatic dependency downgrades, forbids removals and changes to
-held packages, and keeps existing configuration files in case of dpkg
+verified automatic dependency removals and downgrades, forbids removals
+of manual, held or essential packages and changes to held packages,
+and keeps existing configuration files in case of dpkg
 conffile prompts. It uses the normal APT authentication and pinning
 configuration, not the unattended-upgrades origin allowlist.
 
