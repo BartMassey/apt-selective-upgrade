@@ -14,8 +14,8 @@ mixed Debian system may have priorities like these:
 | unstable | 440 |
 | experimental | -1 |
 
-These are illustrative, not installed by this project. Configure pins and
-sources to suit the host. Priorities below 1000 prevent APT's ordinary
+(These are illustrative, not installed by this project. Configure pins and
+sources to suit the host.) Priorities below 1000 prevent APT's ordinary
 candidate policy from automatically choosing downgrades; selective
 resolution may still use compatible older versions for dependencies marked
 automatic. An installed version's original archive is not always available
@@ -98,29 +98,38 @@ dependencies; the plan is simulated and checked for protected removals
 and downgrades before installation. The helper explicitly disables
 separate automatic removal of unused packages.
 
-Unattended-upgrades uses Python APT internally rather than EDSP. The
-optional systemd drop-in therefore runs the standalone helper after the
-ordinary daily upgrade service. It uses noninteractive APT, permits
-verified automatic dependency removals and downgrades, forbids removals
-of manual, held or essential packages and changes to held packages,
-and keeps existing configuration files in case of dpkg
-conffile prompts. It uses the normal APT authentication and pinning
-configuration, not the unattended-upgrades origin allowlist.
+Unattended-upgrades uses Python APT internally rather than
+EDSP. The optional `systemd` drop-in therefore runs the
+standalone helper after the ordinary daily upgrade
+service. It uses noninteractive APT, permits verified
+automatic dependency removals and downgrades, forbids
+removals of manual, held or essential packages and changes
+to held packages, and keeps existing configuration files in
+case of dpkg conffile prompts. It uses the normal APT
+authentication and pinning configuration, not the
+unattended-upgrades origin allowlist.
 
 ## Limitations
 
-- Tested on Debian with APT 3.3.7; the adapter uses interfaces and solver
-  diagnostics that may change across APT releases.
-- The selective pass attempts the full target set together. A failed
-  standalone or unattended transaction does not automatically search
-  arbitrary smaller subsets. Run the helper with explicit package names
-  to address smaller groups.
+- Tested on Debian with APT 3.3.7; the adapter uses
+  interfaces and solver diagnostics that may change across
+  APT releases.
+
+- The selective pass attempts the full target set
+  together. A failed standalone or unattended transaction
+  does not automatically search arbitrary smaller
+  subsets. Run the helper with explicit package names to
+  address smaller groups.
+
 - A package marked automatic can be downgraded even if it is an application,
   and a manually marked library is protected. This is intentional.
+
 - This is not a general release migration or a tool that selects every
   possible version newer than the installed version when that version is
   not the current APT candidate.
+
 - APT's normal stock fallback may leave upgrades outstanding.
+
 - The daily service is subject to the existing timer, service conditions
   and any failures in the ordinary upgrade pass; unattended execution is
   not guaranteed at a particular time.

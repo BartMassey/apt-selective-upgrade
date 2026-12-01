@@ -5,7 +5,7 @@
 - Debian with APT 3.x and its solver 3.0 (tested on APT 3.3.7).
 - System Python 3 and `python3-apt`.
 - Make, for the installation targets.
-- For automatic upgrades: systemd and `unattended-upgrades`.
+- For automatic upgrades: `systemd` and `unattended-upgrades`.
 
 The project does not add repositories or change APT preferences. Set up
 your sources and pins before using it.
