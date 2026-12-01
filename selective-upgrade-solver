@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """EDSP adapter: upgrade installed candidates with relaxed dependency pins."""
 import re
+from functools import cmp_to_key
 import subprocess
 import sys
 
@@ -9,6 +10,26 @@ import apt_pkg
 STOCK = ['/usr/lib/apt/solvers/solver3', '-o', 'APT::Solver=3.0']
 DECISION = re.compile(rb'^\[\d+\] Install:(\S+?)=(\S+) \(', re.M)
 INSTALL = re.compile(rb'^Install: (\d+)$', re.M)
+STABLE_ARCHIVES = {b'stable', b'stable-security', b'stable-updates'}
+
+
+def stable_release(block):
+    releases = re.search(rb'^APT-Release:[^\n]*\n((?:[ \t][^\n]*\n)+)',
+                         block + b'\n', re.M)
+    if not releases:
+        return False
+    for line in releases[1].splitlines():
+        tags = dict(tag.split(b'=', 1) for tag in line.strip().split(b',')
+                    if b'=' in tag)
+        if tags.get(b'o') == b'Debian' and tags.get(b'a') in STABLE_ARCHIVES:
+            return True
+    return False
+
+
+def candidate_flag(block, selected):
+    # EDSP treats an omitted APT-Candidate field as false.
+    block = re.sub(rb'^APT-Candidate:[^\n]*\n?', b'', block, flags=re.M)
+    return block.rstrip(b'\n') + (b'\nAPT-Candidate: yes' if selected else b'')
 
 
 def fields(stanza):
@@ -27,6 +48,7 @@ class Scenario:
         self.held = set()
         self.automatic = set()
         self.ids = {}
+        stable = {}
         for block in body.split(b'\n\n'):
             if not block:
                 continue
@@ -36,6 +58,9 @@ class Scenario:
             version = f[b'Version']
             self.versions.append((block, name, version))
             self.ids[name, version] = f[b'APT-ID']
+            priority = int(f.get(b'APT-Pin', b'0'))
+            if priority > 0 and stable_release(block):
+                stable.setdefault(name, {})[version] = priority
             if f.get(b'Installed') == b'yes':
                 self.installed[name] = version
                 if f.get(b'APT-Automatic') == b'yes':
@@ -44,6 +69,20 @@ class Scenario:
                 self.held.add(name)
             if f.get(b'APT-Candidate') == b'yes':
                 self.candidates[name] = version
+        # Debian does not store an installed version's original archive.
+        # Once stable supplies the current version (or a newer one), keep
+        # manually selected software on that track without reinstalling it.
+        self.stable_tracks = {}
+        for name, current in self.installed.items():
+            if name in self.automatic or name in self.held:
+                continue
+            eligible = {v: pin for v, pin in stable.get(name, {}).items()
+                        if compare(v, current) >= 0}
+            if not eligible:
+                continue
+            self.stable_tracks[name] = set(eligible) | {current}
+            self.candidates[name] = max(
+                eligible, key=lambda v: (eligible[v], cmp_to_key(compare)(v)))
         self.targets = {name for name, version in self.installed.items()
                         if name not in self.held and name in self.candidates
                         and compare(self.candidates[name], version) > 0}
@@ -55,11 +94,23 @@ class Scenario:
     def prepare(self, allow_auto, selective=True):
         # Held packages remain exactly installed; manual versions may never
         # be downgraded. On the conservative retry no downgrade is allowed.
-        kept = [block for block, name, version in self.versions
-                if name not in self.installed or
-                ((name not in self.held or version == self.installed[name]) and
-                 (compare(version, self.installed[name]) >= 0 or
-                  (allow_auto and self.permitted_downgrade(name, version))))]
+        # Restrict stable-tracked packages in every upgrade attempt, including
+        # the stock fallback. Preserve the installed stanza even if stable
+        # supplies only a newer version.
+        kept = []
+        for block, name, version in self.versions:
+            current = self.installed.get(name)
+            if current is not None:
+                if name in self.held and version != current:
+                    continue
+                if compare(version, current) < 0 and not (
+                        allow_auto and self.permitted_downgrade(name, version)):
+                    continue
+            if name in self.stable_tracks:
+                if version not in self.stable_tracks[name]:
+                    continue
+                block = candidate_flag(block, self.candidates.get(name) == version)
+            kept.append(block)
         lines = self.header.splitlines()
         if selective:
             lines = [line for line in lines if not line.startswith(
@@ -98,6 +149,8 @@ class Scenario:
                 return None
         for name, version in changes.values():
             if name in self.held:
+                return None
+            if name in self.stable_tracks and version not in self.stable_tracks[name]:
                 return None
             if (name in self.installed and compare(version, self.installed[name]) < 0
                     and not self.permitted_downgrade(name, version)):

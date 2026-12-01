@@ -22,6 +22,25 @@ automatic. An installed version's original archive is not always available
 in today's repository indexes, so the tool selects upgrade candidates from
 the current APT policy rather than attempting to reconstruct provenance.
 
+## Returning manually installed packages to stable
+
+If an installed manual package's current version (or a newer version) is
+available from Debian stable, stable-updates, or stable-security with a
+positive pin priority, the selective upgrade policy follows stable for
+that package. The already-installed version need not be reinstalled:
+Debian package state records versions, not the archive from which they
+were installed. Future upgrades select an eligible stable version using
+the existing priorities. A lower stable version does not trigger a manual
+downgrade. The native solver filters non-stable alternatives for tracked
+manual packages in upgrade requests, including fallback attempts.
+The standalone and unattended helper imposes equivalent version
+constraints in the transaction. Explicit ordinary install/remove requests
+still delegate to stock APT, so users may intentionally change tracks.
+
+Other packages continue to follow the existing candidate policy. This
+rule does not globally prefer unstable over testing, alter repository
+pins, or proactively downgrade manual packages.
+
 ## Native solver integration
 
 APT's external dependency solver protocol (EDSP) provides the package

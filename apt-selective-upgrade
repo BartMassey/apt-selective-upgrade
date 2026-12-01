@@ -13,6 +13,27 @@ except ImportError:
     sys.exit('Requires python3-apt (install with apt install python3-apt).')
 
 
+STABLE_ARCHIVES = {'stable', 'stable-security', 'stable-updates'}
+
+
+def stable_track(package):
+    """Allowed stable versions for an installed manual package."""
+    if not package.is_installed or package.is_auto_installed:
+        return []
+    return [v for v in package.versions
+            if v.policy_priority > 0
+            and apt_pkg.version_compare(v.version, package.installed.version) >= 0
+            and any(o.origin == 'Debian' and o.archive in STABLE_ARCHIVES
+                    for o in v.origins)]
+
+
+def selected_version(package, stable_versions):
+    # python-apt lists versions in descending Debian version order.
+    if stable_versions:
+        return max(stable_versions, key=lambda v: v.policy_priority)
+    return package.candidate
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -50,27 +71,40 @@ def main():
         packages = [p for p in cache if p.is_upgradable and any(
             o.origin == 'Debian' and o.archive in ('testing', 'unstable')
             for o in p.candidate.origins)]
-    targets = sorted({p.fullname: p for p in packages
-                      if p.is_installed and p.is_upgradable
-                      and p.name not in holds and p.fullname not in holds}.values(),
-                     key=lambda p: p.fullname)
+    installed = {p.fullname: p for p in cache if p.is_installed}
+    tracks = {name: versions for name, p in installed.items()
+              if (versions := stable_track(p))}
+    target_map = {}
+    for p in packages:
+        if not p.is_installed or p.name in holds or p.fullname in holds:
+            continue
+        version = selected_version(p, tracks.get(p.fullname, []))
+        if version and apt_pkg.version_compare(version.version, p.installed.version) > 0:
+            target_map[p.fullname] = (p, version)
+    targets = sorted(target_map.values(), key=lambda item: item[0].fullname)
     if not targets:
         print('No selected installed packages have upgrades under your current pins.')
         return 0
     # satisfy avoids making existing automatic packages manual just because
     # they are named as upgrade targets.
     relations = [f'{p.name if p.installed.architecture == "all" else p.fullname}'
-                 f' (= {p.candidate.version})' for p in targets]
+                 f' (= {v.version})' for p, v in targets]
     # Pin manual installations to their current version or newer, and
     # holds to their exact current version, in the actual transaction.
     # This protects them even if APT recalculates after the preview.
-    installed = {p.fullname: p for p in cache if p.is_installed}
     for p in installed.values():
         held = p.name in holds or p.fullname in holds
         if held or not p.is_auto_installed:
             name = p.name if p.installed.architecture == 'all' else p.fullname
-            operator = '=' if held else '>='
-            relations.append(f'{name} ({operator} {p.installed.version})')
+            if held:
+                relations.append(f'{name} (= {p.installed.version})')
+            elif p.fullname in tracks:
+                # Keep the current version or an eligible stable version,
+                # even during the actual (not just simulated) transaction.
+                allowed = {p.installed.version} | {v.version for v in tracks[p.fullname]}
+                relations.append(' | '.join(f'{name} (= {v})' for v in sorted(allowed)))
+            else:
+                relations.append(f'{name} (>= {p.installed.version})')
     command = ['/usr/bin/apt-get', '--no-remove', '--no-install-recommends',
                '-o', 'APT::Get::Assume-Yes=false', '-o', 'APT::Solver=3.0', '-o', 'APT::Solver::Strict-Pinning=false',
                'satisfy', *relations]
@@ -88,12 +122,17 @@ def main():
     # Verify the downgrade policy independently of the solver constraints.
     for line in result.stdout.splitlines():
         match = re.match(r'^Inst (\S+) \[([^]]+)\] \((\S+)', line)
-        if match and apt_pkg.version_compare(match[3], match[2]) < 0:
+        if match:
             try:
                 p = cache[match[1]]
             except KeyError:
-                print(f'Cannot verify downgrade of {match[1]}', file=sys.stderr)
+                print(f'Cannot verify proposed change to {match[1]}', file=sys.stderr)
                 return 1
+            if p.fullname in tracks and match[3] not in (
+                    {p.installed.version} | {v.version for v in tracks[p.fullname]}):
+                print(f'Refusing departure from stable for {match[1]}', file=sys.stderr)
+                return 1
+        if match and apt_pkg.version_compare(match[3], match[2]) < 0:
             if not p.is_auto_installed or p.name in holds or p.fullname in holds:
                 print(f'Refusing downgrade of protected package {match[1]}', file=sys.stderr)
                 return 1

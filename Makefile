@@ -22,7 +22,7 @@ help:
 install:
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(DATADIR)"
 	install -m 755 apt-selective-upgrade "$(DESTDIR)$(BINDIR)/apt-selective-upgrade"
-	install -m 644 bash-integration.sh README.md DESIGN.md selective-upgrade.conf "$(DESTDIR)$(DATADIR)/"
+	install -m 644 bash-integration.sh README.md INSTALL.md DESIGN.md selective-upgrade.conf "$(DESTDIR)$(DATADIR)/"
 
 link:
 	install -d "$(BINDIR)" "$(DATADIR)"
