@@ -8,18 +8,21 @@ APTCONFDIR = $(DESTDIR)/etc/apt/apt.conf.d
 SYSTEMDDIR = $(DESTDIR)/etc/systemd/system/apt-daily-upgrade.service.d
 
 .DEFAULT_GOAL := help
-.PHONY: help install link check install-system install-solver install-unattended uninstall-system uninstall-solver uninstall-unattended
+.PHONY: help install uninstall install-helper link check
+.PHONY: install-system install-solver install-unattended
+.PHONY: uninstall-system uninstall-solver uninstall-unattended
 help:
-	@echo "make install              Install the user-local helper"
+	@echo "sudo make install         Enable selective apt upgrade and apt dist-upgrade"
+	@echo "sudo make uninstall       Remove the native APT solver integration"
+	@echo "make install-helper       Install only the user-local helper"
 	@echo "make link                 Link the helper to this source checkout"
 	@echo "make check                Run tests"
-	@echo "sudo make install-solver  Enable native APT upgrade integration"
 	@echo "sudo make install-unattended  Add the daily selective upgrade pass"
 	@echo "sudo make install-system  Install both system integrations"
 	@echo "sudo make uninstall-system  Remove both system integrations"
 	@echo "Run sudo systemctl daemon-reload after changing unattended integration."
 
-install:
+install-helper:
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(DATADIR)"
 	install -m 755 apt-selective-upgrade "$(DESTDIR)$(BINDIR)/apt-selective-upgrade"
 	install -m 644 bash-integration.sh README.md INSTALL.md DESIGN.md selective-upgrade.conf "$(DESTDIR)$(DATADIR)/"
@@ -35,6 +38,9 @@ check:
 	/usr/bin/python3 -B -m unittest -v test_solver.py
 
 # System installation targets do not run upgrades or start timers.
+install: install-solver
+uninstall: uninstall-solver
+
 install-system: install-solver install-unattended
 
 install-solver:

@@ -83,23 +83,28 @@ See [DESIGN.md](DESIGN.md) for details of the resolver and its limitations.
 
 ## Install
 
-Install the native APT integration from the source checkout:
+The default install enables the native APT solver on this host.
+From the source checkout, install it and preview both modes.
 
 ```sh
-sudo make install-solver
+sudo make install
+apt -s upgrade
+apt -s dist-upgrade
 ```
 
-Preview the result, then upgrade normally:
+`sudo make install-solver` remains an equivalent command.
+The installation leaves existing timers and pins untouched.
+To check the active solver, run the following command and
+look for `Solver='selective-upgrade'`.
 
 ```sh
-sudo apt update
-apt-get -s upgrade
-sudo apt upgrade
+apt-config shell Solver APT::Solver
 ```
 
-Both `apt upgrade` and `apt-get dist-upgrade` use the adapter automatically.
-Ordinary explicit install and remove requests are delegated to APT's stock
-solver; they are not selective-upgrade operations.
+`apt upgrade` and `apt dist-upgrade` now use the selective
+solver automatically, as do `apt full-upgrade` and the
+corresponding `apt-get` commands. The adapter passes explicit
+install and remove requests through to APT's stock solver.
 
 ### Optional: unattended upgrades
 
@@ -131,10 +136,12 @@ an otherwise-disabled timer.
 
 ### Optional: standalone helper
 
-Use the helper without installing a system-wide solver:
+Use `make install-helper` for the user-local installation
+previously provided by `make install`. This leaves system-wide
+APT settings unchanged.
 
 ```sh
-make install
+make install-helper
 ~/.local/bin/apt-selective-upgrade
 ```
 
@@ -158,7 +165,8 @@ or request an unrelated autoremove cleanup.
 
 Ordinary `apt upgrade` respects APT's no-removal mode. To resolve package
 transitions that require replacing an automatic dependency, preview
-`apt-get -s dist-upgrade`, then use `sudo apt full-upgrade` if appropriate.
+`apt -s dist-upgrade`, then use `sudo apt dist-upgrade` if
+appropriate.
 The standalone and unattended helper also permit automatic dependency
 removals. Manual, held, and essential packages cannot be removed by
 selective upgrades or the native upgrade fallback.
@@ -176,10 +184,11 @@ sudo apt-mark manual PACKAGE
 
 ## Remove the integration
 
-From the source checkout, remove one or both integrations:
+Run `sudo make uninstall` to undo the default install.
+This is equivalent to `sudo make uninstall-solver`. If you
+also installed the optional daily pass, remove it separately.
 
 ```sh
-sudo make uninstall-solver
 sudo make uninstall-unattended
 sudo systemctl daemon-reload
 ```
@@ -196,8 +205,9 @@ make check                            # unit tests and CLI/shell checks
 ./apt-selective-upgrade --unattended-preview
 ```
 
-Use `make link` instead of `make install` to link the user-local helper to
-the checkout during development. Re-run the system installation targets
-after changing a system-installed script.
+Use `make link` instead of `make install-helper` to link the
+user-local helper to the checkout during development.
+Re-run the system installation targets after changing a
+system-installed script.
 
 See [DESIGN.md](DESIGN.md) for resolver details, examples, and limitations.

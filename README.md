@@ -42,26 +42,31 @@ explanation. To summarize:
   necessary new dependencies and excludes optional
   recommendations. It respects APT's no-removal mode:
   ordinary `upgrade` does not remove packages, while
-  `full-upgrade` and the standalone/unattended helper can
+  `dist-upgrade`, `full-upgrade` and the standalone helper can
   replace automatic dependencies. The tool does not request
   a separate autoremove cleanup.  If selective resolution
   fails, native APT falls back to its ordinary solver with
   manual-package and held-package protections retained.
 
-## Installation Options
+## Installation
 
-See [`INSTALL.md`](INSTALL.md) for full installation
-instructions. This software can be installed in two modes:
+The default install enables the selective solver system-wide
+for `apt upgrade` and `apt dist-upgrade`. Preview both commands
+without changing any packages.
 
-* *Automatic:* The policy is enabled by an APT plugin. The
-  policy applies to normal `apt upgrade` and `apt-get
-  dist-upgrade`.  An optional unattended-upgrade pass and
-  standalone preview helper are also available. Explicit
-  install and remove commands retain stock APT behavior.
+```sh
+sudo make install
+apt -s upgrade
+apt -s dist-upgrade
+```
 
-* *Manual:* The policy is enabled by the
-  `apt-selective-upgrade` tool. No changes are made to the
-  existing APT configuration.
+This also covers `apt full-upgrade` and the corresponding
+`apt-get` commands. Explicit installs and removals use APT's
+stock solver. The default install leaves scheduling alone.
+
+For the standalone helper only, use `make install-helper`.
+See [`INSTALL.md`](INSTALL.md) for the optional daily pass
+and removal instructions.
 
 Requires Debian with APT 3.x (tested on 3.3.7), system Python 3 and
 `python3-apt`. No repositories or pins are installed automatically.

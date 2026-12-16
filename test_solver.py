@@ -1,9 +1,12 @@
 """Small EDSP scenarios to test downgrade policy without touching package state."""
 import importlib.machinery
 import importlib.util
-import unittest
+import os
+from pathlib import Path
 import subprocess
+import tempfile
 from types import SimpleNamespace
+import unittest
 
 import apt_pkg
 
@@ -45,6 +48,51 @@ def scenario(auto=True, held=False):
 TRACE = (b'[1] Install:application:amd64=2 (application:amd64)\n'
          b'[2] Install:dependency:amd64=1 (dependency:amd64)\n')
 OUTPUT = b'Install: 2\n\n'
+
+
+class NativeInstall(unittest.TestCase):
+    def test_default_install_routes_both_upgrade_commands(self):
+        """Exercise real APT against a staged install and one dummy package."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(['make', '-s', 'install', f'DESTDIR={root}'],
+                           env=dict(os.environ, MAKEFLAGS=''), check=True)
+            adapter = root / 'usr/lib/apt/solvers/selective-upgrade'
+            self.assertTrue((root / 'etc/apt/apt.conf.d/90selective-upgrade').is_file())
+            self.assertFalse((root / 'etc/systemd').exists())
+            # Record APT's request before passing it to the installed adapter.
+            adapter.rename(adapter.with_suffix('.real'))
+            adapter.write_text('#!/bin/sh\ncat > "$0.request"\n'
+                               'exec "$0.real" < "$0.request"\n')
+            adapter.chmod(0o755)
+            (root / 'etc/apt/sources.list').touch()
+            (root / 'etc/apt/sources.list.d').mkdir()
+            (root / 'status').write_text(
+                'Package: demo\nStatus: install ok installed\nArchitecture: all\n'
+                'Version: 1\nDescription: Test application\n\n')
+            config = root / 'apt.conf'
+            config.write_text(f'''Dir::Etc "{root}/etc/apt";
+Dir::State::status "{root}/status";
+Dir::State::extended_states "{root}/extended_states";
+Dir::Cache::pkgcache "";
+Dir::Cache::srcpkgcache "";
+#clear Dir::Bin::solvers;
+Dir::Bin::solvers:: "{adapter.parent}";
+''')
+            for command in ('upgrade', 'dist-upgrade'):
+                with self.subTest(command=command):
+                    result = subprocess.run(
+                        ['apt', '-s', command], capture_output=True,
+                        env=dict(os.environ, APT_CONFIG=str(config)))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    request = adapter.with_suffix('.request')
+                    self.assertTrue(request.is_file(), 'APT did not invoke the adapter')
+                    header = solver.fields(request.read_bytes().partition(b'\n\n')[0])
+                    request.unlink()
+                    self.assertEqual(header[b'Upgrade-All'], b'yes')
+                    self.assertNotEqual(header.get(b'Forbid-New-Install'), b'yes')
+                    self.assertEqual(header.get(b'Forbid-Remove') == b'yes',
+                                     command == 'upgrade')
 
 
 class DowngradePolicy(unittest.TestCase):
