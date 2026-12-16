@@ -198,38 +198,45 @@ def main():
     apt_pkg.init()
     raw = sys.stdin.buffer.read()
     request = fields(raw.partition(b'\n\n')[0])
-    if (request.get(b'Upgrade-All') != b'yes'
-            or request.get(b'Install') or request.get(b'Remove')):
+    targeted = request.get(b'Solver') == b'selective-upgrade-targets'
+    upgrade = (request.get(b'Upgrade-All') == b'yes'
+               and not request.get(b'Install') and not request.get(b'Remove'))
+    if not (targeted or upgrade):
         return subprocess.run(STOCK, input=raw).returncode
     scenario = Scenario(raw)
-    if scenario.targets and request.get(b'Forbid-New-Install') != b'yes':
-        command = STOCK + PROTECT_MANUAL + ['-o', 'APT::Solver::Strict-Pinning=false',
-                           '-o', 'APT::Install-Recommends=false']
-        trial = subprocess.run(command + ['-o', 'Debug::APT::Solver=1'],
+    protected = STOCK + PROTECT_MANUAL
+    selective = protected + ['-o', 'APT::Solver::Strict-Pinning=false',
+                             '-o', 'APT::Install-Recommends=false']
+    if targeted:
+        # Keep the helper's exact satisfy dependencies. Never expand a
+        # named request into an upgrade of all installed candidates.
+        scenario.forbid_remove = True
+    elif scenario.targets and request.get(b'Forbid-New-Install') != b'yes':
+        trial = subprocess.run(selective + ['-o', 'Debug::APT::Solver=1'],
                                input=scenario.prepare(True), capture_output=True)
         if successful(trial, scenario):
             completed = scenario.complete_solution(trial.stdout, trial.stderr)
             if completed is not None:
                 sys.stdout.buffer.write(completed)
                 return 0
-        print('Could not verify dependency downgrades; retrying without downgrades.',
+        print('Selective trial failed or could not be verified. Retrying without downgrades.',
               file=sys.stderr)
-        trial = subprocess.run(command, input=scenario.prepare(False),
+        trial = subprocess.run(selective, input=scenario.prepare(False),
                                stdout=subprocess.PIPE)
         if successful(trial, scenario):
             sys.stdout.buffer.write(trial.stdout)
             return 0
         print('Selective upgrade unavailable; falling back to ordinary APT solver.',
               file=sys.stderr)
-    # Fallback retains full-upgrade's automatic dependency replacements,
-    # but never permits manual/held removals or downgrades.
-    trial = subprocess.run(STOCK + PROTECT_MANUAL,
+    # Keep the original request for exact targets and ordinary fallback.
+    # Both use the same stable, hold and downgrade filters.
+    trial = subprocess.run(selective if targeted else protected,
                            input=scenario.prepare(False, selective=False),
                            stdout=subprocess.PIPE)
     if not scenario.valid_removals(trial.stdout):
         sys.stdout.buffer.write(
             b'Error: ERR_PROTECTED_REMOVAL\n'
-            b'Message: Upgrade would remove a manually installed, held, or essential package.\n\n')
+            b'Message: The requested upgrade would remove a protected package.\n\n')
         return 1
     sys.stdout.buffer.write(trial.stdout)
     return trial.returncode

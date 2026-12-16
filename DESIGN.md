@@ -33,9 +33,9 @@ were installed. Future upgrades select an eligible stable version using
 the existing priorities. A lower stable version does not trigger a manual
 downgrade. The native solver filters non-stable alternatives for tracked
 manual packages in upgrade requests, including fallback attempts.
-The standalone and unattended helper imposes equivalent version
-constraints in the transaction. Explicit ordinary install/remove requests
-still delegate to stock APT, so users may intentionally change tracks.
+The adapter applies these constraints to scheduled and named
+upgrades as well. Explicit install and remove requests use
+stock APT, so users can intentionally change tracks.
 
 Other packages continue to follow the existing candidate policy. This
 rule does not globally prefer unstable over testing, alter repository
@@ -81,33 +81,41 @@ validates the completed solution.
 
 See [APT's EDSP protocol specification](https://github.com/Debian/apt/blob/main/doc/external-dependency-solver-protocol.md).
 
-## Standalone and unattended mode
+## Scheduled and targeted upgrades
 
-The standalone helper uses `python3-apt` to identify installed packages
-with newer Debian testing/unstable candidates. An explicit package list
-instead restricts the target set to these installed, upgradable packages.
-APT's current pins select the target versions.
+The systemd service runs `apt-get update` followed by
+`apt-get -y -c /etc/apt/apt-selective-upgrade.conf upgrade`.
+The profile selects the same external solver as interactive
+upgrades. It allows new dependencies and disables removals,
+automatic cleanup, held-package changes and unattended
+downgrades. APT refuses a transaction that would require
+confirmation for a downgrade. The preview uses the same
+profile with `-s` and the existing indexes.
 
-The helper invokes `apt-get satisfy` with exact target versions, rather
-than `apt-get install`, to avoid marking upgrade targets as manual merely
-because they were named as targets. Additional constraints keep manual
-packages at least as new as their installed versions and held packages at
-their exact installed versions. Manual and essential packages are
-constrained to remain installed. The solver may replace automatic
-dependencies; the plan is simulated and checked for protected removals
-and downgrades before installation. The helper explicitly disables
-separate automatic removal of unused packages.
+Debian's unattended-upgrades program selects packages with
+Python APT and commits its own transaction. It does not issue
+an EDSP upgrade request. Running a separate service keeps
+Debian's source allowlist, schedule and success status
+independent. The selective service considers candidates from
+all configured sources. It orders itself after Debian's APT
+jobs when queued together and waits up to five minutes for the
+dpkg lock.
 
-Unattended-upgrades uses Python APT internally rather than
-EDSP. The optional `systemd` drop-in therefore runs the
-standalone helper after the ordinary daily upgrade
-service. It uses noninteractive APT, permits verified
-automatic dependency removals and downgrades, forbids
-removals of manual, held or essential packages and changes
-to held packages, and keeps existing configuration files in
-case of dpkg conffile prompts. It uses the normal APT
-authentication and pinning configuration, not the
-unattended-upgrades origin allowlist.
+Without package names the optional helper runs a regular
+selective upgrade simulation. With names it asks Python APT
+for installed, unheld upgrade candidates and gives their
+exact versions to `apt-get satisfy`. This preserves automatic
+marks. A second solver name, `selective-upgrade-targets`, links
+to the same adapter. This distinguishes the helper's synthetic
+satisfy package from ordinary install or remove operations.
+
+In targeted mode the adapter applies the same stable-track,
+hold and downgrade filters as the conservative fallback.
+It preserves the explicit dependencies, forbids removals
+and never expands a failed request into a general upgrade.
+An unsatisfiable named candidate produces an APT error.
+Ordinary `apt install`, `apt remove` and `apt-get satisfy`
+continue to use stock resolution.
 
 ## Limitations
 
@@ -115,11 +123,10 @@ unattended-upgrades origin allowlist.
   interfaces and solver diagnostics that may change across
   APT releases.
 
-- The selective pass attempts the full target set
-  together. A failed standalone or unattended transaction
-  does not automatically search arbitrary smaller
-  subsets. Run the helper with explicit package names to
-  address smaller groups.
+- The selective pass attempts the full target set together.
+  On a conflict, the protected fallback can leave a package
+  back and upgrade compatible candidates. It does not search
+  every possible subset.
 
 - A package marked automatic can be downgraded even if it is an application,
   and a manually marked library is protected. This is intentional.
@@ -130,9 +137,9 @@ unattended-upgrades origin allowlist.
 
 - APT's normal stock fallback may leave upgrades outstanding.
 
-- The daily service is subject to the existing timer, service conditions
-  and any failures in the ordinary upgrade pass; unattended execution is
-  not guaranteed at a particular time.
+- Scheduled operations can fail if indexes cannot be refreshed
+  or the package manager is busy. Timers skip missed runs
+  while powered off.
 
 ## Raw APT profile (advanced)
 

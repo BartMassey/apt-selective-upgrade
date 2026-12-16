@@ -5,7 +5,10 @@ DATADIR ?= $(PREFIX)/share/apt-selective-upgrade
 SOLVERDIR = $(DESTDIR)/usr/lib/apt/solvers
 LIBEXECDIR = $(DESTDIR)/usr/local/libexec
 APTCONFDIR = $(DESTDIR)/etc/apt/apt.conf.d
-SYSTEMDDIR = $(DESTDIR)/etc/systemd/system/apt-daily-upgrade.service.d
+SYSTEMDDIR = $(DESTDIR)/etc/systemd/system
+SCHEDULE ?= daily
+UNIT = apt-selective-upgrade
+LEGACY_HOOK = $(SYSTEMDDIR)/apt-daily-upgrade.service.d/selective-upgrades.conf
 
 .DEFAULT_GOAL := help
 .PHONY: help install uninstall install-helper link check
@@ -14,13 +17,13 @@ SYSTEMDDIR = $(DESTDIR)/etc/systemd/system/apt-daily-upgrade.service.d
 help:
 	@echo "sudo make install         Enable selective apt upgrade and apt dist-upgrade"
 	@echo "sudo make uninstall       Remove the native APT solver integration"
-	@echo "make install-helper       Install only the user-local helper"
+	@echo "make install-helper       Install the optional solver frontend"
 	@echo "make link                 Link the helper to this source checkout"
 	@echo "make check                Run tests"
-	@echo "sudo make install-unattended  Add the daily selective upgrade pass"
-	@echo "sudo make install-system  Install both system integrations"
+	@echo "sudo make install-unattended  Install the solver and daily timer"
+	@echo "sudo make install-unattended SCHEDULE=weekly  Use Sundays at 04:00"
 	@echo "sudo make uninstall-system  Remove both system integrations"
-	@echo "Run sudo systemctl daemon-reload after changing unattended integration."
+	@echo "Reload systemd and enable apt-selective-upgrade.timer as described in INSTALL.md."
 
 install-helper:
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(DATADIR)"
@@ -41,22 +44,39 @@ check:
 install: install-solver
 uninstall: uninstall-solver
 
-install-system: install-solver install-unattended
+install-system: install-unattended
 
 install-solver:
 	install -d "$(SOLVERDIR)" "$(APTCONFDIR)"
 	install -m 755 selective-upgrade-solver "$(SOLVERDIR)/selective-upgrade"
+	ln -sfn selective-upgrade "$(SOLVERDIR)/selective-upgrade-targets"
+	install -m 644 apt-selective-upgrade.conf "$(DESTDIR)/etc/apt/apt-selective-upgrade.conf"
 	install -m 644 90selective-upgrade "$(APTCONFDIR)/90selective-upgrade"
 
-install-unattended:
-	install -d "$(LIBEXECDIR)" "$(SYSTEMDDIR)"
+install-unattended: check-schedule install-solver
+	install -d "$(SYSTEMDDIR)" "$(LIBEXECDIR)"
 	install -m 755 apt-selective-upgrade "$(LIBEXECDIR)/apt-selective-upgrade"
-	install -m 644 selective-upgrades.conf "$(SYSTEMDDIR)/selective-upgrades.conf"
+	install -m 644 $(UNIT).service "$(SYSTEMDDIR)/$(UNIT).service"
+	install -m 644 $(UNIT)-$(SCHEDULE).timer "$(SYSTEMDDIR)/$(UNIT).timer"
+	if test -f "$(LEGACY_HOOK)"; then rm -f "$(LEGACY_HOOK)"; fi
 
-uninstall-system: uninstall-solver uninstall-unattended
+.PHONY: check-schedule
+check-schedule:
+ifneq ($(SCHEDULE),daily)
+ifneq ($(SCHEDULE),weekly)
+	$(error SCHEDULE must be daily or weekly)
+endif
+endif
+	@if test -e "$(LEGACY_HOOK)" && ! cmp -s legacy-selective-upgrades.conf "$(LEGACY_HOOK)"; then \
+	    echo "Review locally modified $(LEGACY_HOOK) before installing." >&2; exit 1; \
+	fi
+
+uninstall-system: uninstall-unattended uninstall-solver
 
 uninstall-solver:
-	rm -f "$(APTCONFDIR)/90selective-upgrade" "$(SOLVERDIR)/selective-upgrade"
+	rm -f "$(APTCONFDIR)/90selective-upgrade" "$(SOLVERDIR)/selective-upgrade" \
+	    "$(SOLVERDIR)/selective-upgrade-targets" "$(DESTDIR)/etc/apt/apt-selective-upgrade.conf"
 
 uninstall-unattended:
-	rm -f "$(SYSTEMDDIR)/selective-upgrades.conf" "$(LIBEXECDIR)/apt-selective-upgrade"
+	rm -f "$(SYSTEMDDIR)/$(UNIT).service" "$(SYSTEMDDIR)/$(UNIT).timer"
+	rm -f "$(LIBEXECDIR)/apt-selective-upgrade"

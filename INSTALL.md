@@ -5,7 +5,8 @@
 - Debian with APT 3.x and its solver 3.0 (tested on APT 3.3.7).
 - System Python 3 and `python3-apt`.
 - Make, for the installation targets.
-- For automatic upgrades: `systemd` and `unattended-upgrades`.
+- For scheduled upgrades, install systemd. Debian’s own
+  unattended-upgrades service is optional.
 
 The project does not add repositories or change APT preferences. Set up
 your sources and pins before using it.
@@ -106,56 +107,93 @@ solver automatically, as do `apt full-upgrade` and the
 corresponding `apt-get` commands. The adapter passes explicit
 install and remove requests through to APT's stock solver.
 
-### Optional: unattended upgrades
+### Optional scheduled upgrades
 
-If the machine already uses Debian's unattended-upgrades service and timer,
-install the additional daily pass:
+Choose one schedule. Both commands install the solver, its
+scheduled profile and a separate systemd service and timer.
+They leave Debian's unattended-upgrades settings intact.
 
-```sh
-sudo make install-unattended
-sudo systemctl daemon-reload
-systemctl is-enabled apt-daily-upgrade.timer
-systemctl list-timers apt-daily-upgrade.timer
-/usr/local/libexec/apt-selective-upgrade --unattended-preview
-```
+| Local time | Command |
+| --- | --- |
+| Daily at 07:30 | `sudo make install-unattended` |
+| Sunday at 04:00 | `sudo make install-unattended SCHEDULE=weekly` |
 
-This runs after the existing daily service completes. It adds updates for
-installed Debian testing/unstable candidates, including unstable candidates
-that unattended-upgrades might not normally allow. It does not replace the
-existing stable-security upgrade pass or modify its origin allowlist.
-
-To install both integrations at once:
+Preview the plan with current package indexes, then enable the
+timer. Only the timer starts immediately.
 
 ```sh
-sudo make install-system
+./apt-selective-upgrade --unattended-preview
 sudo systemctl daemon-reload
+sudo systemctl enable --now apt-selective-upgrade.timer
+systemctl list-timers apt-selective-upgrade.timer
 ```
 
-Installing either integration does not immediately run an upgrade or enable
-an otherwise-disabled timer.
+To change schedules, repeat the chosen install command, reload
+systemd and restart `apt-selective-upgrade.timer`. For other
+times, use `sudo systemctl edit apt-selective-upgrade.timer`.
+Clear the inherited calendar before adding a replacement.
 
-### Optional: standalone helper
+```ini
+[Timer]
+OnCalendar=
+OnCalendar=Sat *-*-* 05:00:00
+```
 
-Use `make install-helper` for the user-local installation
-previously provided by `make install`. This leaves system-wide
-APT settings unchanged.
+The service refreshes the package lists before each upgrade.
+A failed refresh stops that run. Both presets skip missed runs
+when the machine is powered off. Check the latest result with
+`journalctl -u apt-selective-upgrade.service`.
+
+The scheduled job considers **all configured APT sources**,
+including third-party repositories. Debian's unattended-upgrades
+origin filters only govern Debian's own job. Review your pins
+and the simulation before enabling the timer. The job allows new
+dependencies, forbids removals and held-package changes, and
+refuses unattended downgrades. It uses dpkg's default conffile
+decision and keeps the existing file when there is no default.
+It never requests a reboot.
+
+#### Migrating an old daily installation
+
+`install-unattended` and its alias `install-system` remove the
+old, unmodified `selective-upgrades.conf` service hook. A local
+edit stops installation for review. Reload systemd so the old
+hook no longer runs. The new timer needs explicit activation.
+Debian's daily service keeps its own timer and policy.
+
+The installer updates `/usr/local/libexec/apt-selective-upgrade`
+for existing scripts and previews. The service calls APT
+directly. Refresh copied user helpers with `make install-helper`.
+Linked helpers follow the checkout.
+
+### Optional command-line helper
+
+Install the native solver first. The helper uses that solver
+for previews, named packages and interactive upgrades.
 
 ```sh
 make install-helper
 ~/.local/bin/apt-selective-upgrade
 ```
 
-If `~/.local/bin` is on your PATH:
+With `~/.local/bin` on your PATH, try these examples.
 
 ```sh
-apt-selective-upgrade                 # preview all testing/unstable candidates
-apt-selective-upgrade firefox         # preview one installed package
-apt-selective-upgrade --apply         # preview, then request APT confirmation
+apt-selective-upgrade                 # preview all candidates
+apt-selective-upgrade firefox         # preview one package
+apt-selective-upgrade --apply firefox # preview, then confirm
+apt-selective-upgrade --unattended-preview
 ```
 
-An optional Bash shortcut, `apt selective-upgrade`, is available by sourcing
-`~/.local/share/apt-selective-upgrade/bash-integration.sh` in your Bash
-startup file. The native solver integration does not require this shortcut.
+A named request may bring in dependencies. If the requested
+candidate conflicts with a protected package, the command
+fails without trying unrelated upgrades. The compatibility
+option `--unattended` runs the scheduled upgrade as root with
+the existing indexes. The timer invokes APT directly.
+
+For the optional Bash shortcut `apt selective-upgrade`, source
+`~/.local/share/apt-selective-upgrade/bash-integration.sh`
+from your Bash startup file.
 
 ## Reviewing upgrades
 
@@ -167,9 +205,9 @@ Ordinary `apt upgrade` respects APT's no-removal mode. To resolve package
 transitions that require replacing an automatic dependency, preview
 `apt -s dist-upgrade`, then use `sudo apt dist-upgrade` if
 appropriate.
-The standalone and unattended helper also permit automatic dependency
-removals. Manual, held, and essential packages cannot be removed by
-selective upgrades or the native upgrade fallback.
+The scheduled job and named helper requests forbid removals.
+Manual, held and essential packages remain protected even in
+the native upgrade fallback.
 
 Downgrades are permitted only for packages marked automatic by APT.
 A manually installed package returns to the stable upgrade track once its
@@ -184,18 +222,20 @@ sudo apt-mark manual PACKAGE
 
 ## Remove the integration
 
-Run `sudo make uninstall` to undo the default install.
-This is equivalent to `sudo make uninstall-solver`. If you
-also installed the optional daily pass, remove it separately.
+If the timer is installed, disable it before removing its
+service. Leave the native solver in place for interactive use
+by running only this sequence.
 
 ```sh
+sudo systemctl disable --now apt-selective-upgrade.timer
 sudo make uninstall-unattended
 sudo systemctl daemon-reload
 ```
 
-Alternatively, `sudo make uninstall-system` removes both. Existing package
-sources, preferences, installed packages, and the ordinary unattended-upgrade
-timer are left unchanged.
+Run `sudo make uninstall` to remove the solver and profile.
+After disabling the timer, `sudo make uninstall-system` can
+remove both integrations together. Reload systemd afterward.
+These commands leave Debian's timers and package pins alone.
 
 ## Development
 

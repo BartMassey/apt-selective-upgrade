@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh APT indexes and apply selective upgrades
+Wants=network-online.target
+After=network-online.target apt-daily.service apt-daily-upgrade.service
+
+[Service]
+Type=oneshot
+Environment=DEBIAN_FRONTEND=noninteractive
+Environment=NEEDRESTART_MODE=l
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+ExecStart=/usr/bin/apt-get -o Acquire::Retries=3 --error-on=any update
+ExecStart=/usr/bin/apt-get -y -c /etc/apt/apt-selective-upgrade.conf upgrade

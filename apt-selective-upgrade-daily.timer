@@ -1,0 +1,9 @@
+[Unit]
+Description=Run selective APT upgrades daily
+
+[Timer]
+OnCalendar=*-*-* 07:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-from types import SimpleNamespace
 import unittest
 
 import apt_pkg
@@ -14,10 +13,6 @@ loader = importlib.machinery.SourceFileLoader('selective_solver', 'selective-upg
 spec = importlib.util.spec_from_loader(loader.name, loader)
 solver = importlib.util.module_from_spec(spec)
 loader.exec_module(solver)
-helper_loader = importlib.machinery.SourceFileLoader('selective_helper', 'apt-selective-upgrade')
-helper_spec = importlib.util.spec_from_loader(helper_loader.name, helper_loader)
-helper = importlib.util.module_from_spec(helper_spec)
-helper_loader.exec_module(helper)
 apt_pkg.init()
 
 
@@ -51,27 +46,47 @@ OUTPUT = b'Install: 2\n\n'
 
 
 class NativeInstall(unittest.TestCase):
-    def test_default_install_routes_both_upgrade_commands(self):
-        """Exercise real APT against a staged install and one dummy package."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            subprocess.run(['make', '-s', 'install', f'DESTDIR={root}'],
-                           env=dict(os.environ, MAKEFLAGS=''), check=True)
-            adapter = root / 'usr/lib/apt/solvers/selective-upgrade'
-            self.assertTrue((root / 'etc/apt/apt.conf.d/90selective-upgrade').is_file())
-            self.assertFalse((root / 'etc/systemd').exists())
-            # Record APT's request before passing it to the installed adapter.
-            adapter.rename(adapter.with_suffix('.real'))
-            adapter.write_text('#!/bin/sh\ncat > "$0.request"\n'
-                               'exec "$0.real" < "$0.request"\n')
-            adapter.chmod(0o755)
-            (root / 'etc/apt/sources.list').touch()
-            (root / 'etc/apt/sources.list.d').mkdir()
-            (root / 'status').write_text(
-                'Package: demo\nStatus: install ok installed\nArchitecture: all\n'
-                'Version: 1\nDescription: Test application\n\n')
-            config = root / 'apt.conf'
-            config.write_text(f'''Dir::Etc "{root}/etc/apt";
+    """Exercise real APT with a staged plugin and an offline package list."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.systemd = self.root / 'etc/systemd/system'
+        self.profile = self.root / 'etc/apt/apt-selective-upgrade.conf'
+        self.install('install')
+
+    def install(self, *args, check=True):
+        return subprocess.run(['make', '-s', *args, f'DESTDIR={self.root}'],
+                              env=dict(os.environ, MAKEFLAGS=''),
+                              capture_output=True, check=check)
+
+    def configure_apt(self, blocked=False):
+        root = self.root
+        # Capture the actual EDSP request before passing it to the adapter.
+        adapter = root / 'usr/lib/apt/solvers/selective-upgrade'
+        adapter.rename(adapter.with_suffix('.real'))
+        adapter.write_text('#!/bin/sh\ncat > "$0.request"\n'
+                           'exec "$(dirname "$0")/selective-upgrade.real" < "$0.request"\n')
+        adapter.chmod(0o755)
+        self.request = adapter.with_suffix('.request')
+        (root / 'etc/apt/sources.list').write_text('deb [trusted=yes] file:/packages ./\n')
+        (root / 'etc/apt/sources.list.d').mkdir()
+        (root / 'lists').mkdir()
+        status = packages = ''
+        for name in ('demo', 'other'):
+            status += (f'Package: {name}\nStatus: install ok installed\n'
+                       'Architecture: all\nVersion: 1\nDescription: Test application\n\n')
+            packages += (f'Package: {name}\nArchitecture: all\nVersion: 2\n'
+                         f'Filename: {name}.deb\nSize: 10\n')
+            if blocked and name == 'other':
+                packages += 'Depends: unavailable (>= 2)\n'
+            packages += 'Description: Test application\n\n'
+        (root / 'status').write_text(status)
+        (root / 'lists/_packages_._Packages').write_text(packages)
+        config = root / 'apt.conf'
+        config.write_text(f'''Dir::Etc "{root}/etc/apt";
+Dir::State::lists "{root}/lists/";
 Dir::State::status "{root}/status";
 Dir::State::extended_states "{root}/extended_states";
 Dir::Cache::pkgcache "";
@@ -79,20 +94,99 @@ Dir::Cache::srcpkgcache "";
 #clear Dir::Bin::solvers;
 Dir::Bin::solvers:: "{adapter.parent}";
 ''')
-            for command in ('upgrade', 'dist-upgrade'):
-                with self.subTest(command=command):
-                    result = subprocess.run(
-                        ['apt', '-s', command], capture_output=True,
-                        env=dict(os.environ, APT_CONFIG=str(config)))
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    request = adapter.with_suffix('.request')
-                    self.assertTrue(request.is_file(), 'APT did not invoke the adapter')
-                    header = solver.fields(request.read_bytes().partition(b'\n\n')[0])
-                    request.unlink()
-                    self.assertEqual(header[b'Upgrade-All'], b'yes')
-                    self.assertNotEqual(header.get(b'Forbid-New-Install'), b'yes')
-                    self.assertEqual(header.get(b'Forbid-Remove') == b'yes',
-                                     command == 'upgrade')
+        self.env = dict(os.environ, APT_CONFIG=str(config), LC_ALL='C')
+
+    def simulate(self, *args):
+        result = subprocess.run(args, capture_output=True, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def test_default_install_routes_both_upgrade_commands(self):
+        self.assertTrue((self.root / 'etc/apt/apt.conf.d/90selective-upgrade').is_file())
+        self.assertFalse(self.systemd.exists())
+        self.configure_apt()
+        for command in ('upgrade', 'dist-upgrade'):
+            with self.subTest(command=command):
+                self.simulate('apt', '-s', command)
+                self.assertTrue(self.request.is_file(), 'APT did not invoke the adapter')
+                header = solver.fields(self.request.read_bytes().partition(b'\n\n')[0])
+                self.request.unlink()
+                self.assertEqual(header[b'Upgrade-All'], b'yes')
+                self.assertNotEqual(header.get(b'Forbid-New-Install'), b'yes')
+                self.assertEqual(header.get(b'Forbid-Remove') == b'yes', command == 'upgrade')
+
+    def test_scheduled_upgrade_skips_unsatisfiable_candidate(self):
+        self.configure_apt(blocked=True)
+        result = self.simulate('apt-get', '-s', '-y', '-c', str(self.profile), 'upgrade')
+        self.assertIn(b'falling back', result.stderr)
+        self.assertIn(b'Inst demo ', result.stdout)
+        self.assertNotIn(b'Inst other ', result.stdout)
+        self.assertIn(b'Forbid-Remove: yes', self.request.read_bytes())
+        self.assertIn(b'Solver: selective-upgrade\n', self.request.read_bytes())
+
+    def test_helper_limits_targets_and_defaults_to_all(self):
+        self.configure_apt()
+        result = self.simulate('./apt-selective-upgrade', 'demo')
+        self.assertIn(b'Inst demo ', result.stdout)
+        self.assertNotIn(b'Inst other ', result.stdout)
+        request = self.request.with_name('selective-upgrade-targets.request')
+        self.assertIn(b'Solver: selective-upgrade-targets\n', request.read_bytes())
+        result = self.simulate('./apt-selective-upgrade')
+        self.assertIn(b'Inst demo ', result.stdout)
+        self.assertIn(b'Inst other ', result.stdout)
+
+    def test_conflicting_target_never_falls_back_to_all(self):
+        self.configure_apt(blocked=True)
+        result = subprocess.run(['./apt-selective-upgrade', 'other'], env=self.env,
+                                capture_output=True)
+        self.assertEqual(result.returncode, 100, result.stderr)
+        self.assertNotIn(b'Inst demo ', result.stdout)
+
+    def test_held_or_missing_target_cannot_trigger_general_upgrade(self):
+        self.configure_apt()
+        status = self.root / 'status'
+        status.write_text(status.read_text().replace('install ok', 'hold ok', 1))
+        result = self.simulate('./apt-selective-upgrade', 'demo')
+        self.assertIn(b'Skipping held package demo', result.stdout)
+        result = subprocess.run(['./apt-selective-upgrade', 'unknown'], env=self.env,
+                                capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'not installed', result.stderr)
+        self.assertFalse(self.request.exists())
+
+    def test_schedule_migration_and_removal(self):
+        dropin = self.systemd / 'apt-daily-upgrade.service.d/selective-upgrades.conf'
+        dropin.parent.mkdir(parents=True)
+        dropin.write_bytes(Path('legacy-selective-upgrades.conf').read_bytes())
+        unit = self.systemd / 'apt-selective-upgrade.service'
+        timer = self.systemd / 'apt-selective-upgrade.timer'
+        self.install('install-system')
+        self.assertFalse(dropin.exists())
+        self.assertIn('OnCalendar=*-*-* 07:30:00', timer.read_text())
+        helper = self.root / 'usr/local/libexec/apt-selective-upgrade'
+        self.assertEqual(helper.read_bytes(), Path('apt-selective-upgrade').read_bytes())
+        self.assertNotIn('/usr/local/libexec', unit.read_text())
+        self.assertIn('ExecStart=/usr/bin/apt-get -y -c /etc/apt/apt-selective-upgrade.conf upgrade',
+                      unit.read_text())
+        self.install('install-unattended', 'SCHEDULE=weekly')
+        self.assertIn('OnCalendar=Sun *-*-* 04:00:00', timer.read_text())
+        self.assertIn('Persistent=false', timer.read_text())
+        self.install('uninstall-unattended')
+        self.assertFalse(unit.exists())
+        self.assertFalse(helper.exists())
+        self.assertFalse(timer.exists())
+        self.assertTrue(self.profile.is_file())
+
+    def test_refuse_custom_hook_or_invalid_schedule(self):
+        result = self.install('install-unattended', 'SCHEDULE=hourly', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        dropin = self.systemd / 'apt-daily-upgrade.service.d/selective-upgrades.conf'
+        dropin.parent.mkdir(parents=True)
+        dropin.write_text('local modifications\n')
+        result = self.install('install-unattended', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(dropin.read_text(), 'local modifications\n')
+        self.assertFalse((self.systemd / 'apt-selective-upgrade.timer').exists())
 
 
 class DowngradePolicy(unittest.TestCase):
@@ -178,28 +272,6 @@ class StableTracking(unittest.TestCase):
             b'Install: 2\n\n', b'[1] Install:application:amd64=4 (application:amd64)\n'))
 
 
-
-class HelperStableTracking(unittest.TestCase):
-    def test_stable_track_and_no_manual_downgrade(self):
-        def ver(version, archive, pin=950):
-            return SimpleNamespace(version=version, policy_priority=pin,
-                origins=[SimpleNamespace(origin='Debian', archive=archive)])
-        unstable = ver('4', 'unstable', 990)
-        current = ver('2', 'stable')
-        old = ver('1', 'stable')
-        p = SimpleNamespace(is_installed=True, is_auto_installed=False,
-                            installed=current, candidate=unstable,
-                            versions=[unstable, current, old])
-        self.assertEqual(helper.stable_track(p), [current])
-        self.assertIs(helper.selected_version(p, helper.stable_track(p)), current)
-        security = ver('3', 'stable-security', 990)
-        p.versions.insert(1, security)
-        self.assertIs(helper.selected_version(p, helper.stable_track(p)), security)
-        p.is_auto_installed = True
-        self.assertFalse(helper.stable_track(p))
-        self.assertIs(helper.selected_version(p, []), unstable)
-
-
 class RemovalPolicy(unittest.TestCase):
     def fixture(self, automatic=True, held=False, essential=False, forbid=False):
         header = (b'Request: EDSP 0.5\nArchitecture: amd64\nArchitectures: amd64\n'
@@ -252,18 +324,6 @@ class RemovalPolicy(unittest.TestCase):
                     input=self.fixture(**options), capture_output=True)
                 self.assertNotIn(b'Remove: 3\n', result.stdout)
                 self.assertNotIn(b'Install: 2\n', result.stdout)
-
-    def test_helper_removal_policy(self):
-        p = SimpleNamespace(is_installed=True, is_auto_installed=True,
-                            essential=False, name='oldlib', fullname='oldlib:amd64')
-        self.assertTrue(helper.permitted_removal(p, set()))
-        self.assertFalse(helper.permitted_removal(p, {'oldlib'}))
-        self.assertFalse(helper.permitted_removal(p, {'oldlib:amd64'}))
-        p.is_auto_installed = False
-        self.assertFalse(helper.permitted_removal(p, set()))
-        p.is_auto_installed = True
-        p.essential = True
-        self.assertFalse(helper.permitted_removal(p, set()))
 
 
 if __name__ == '__main__':

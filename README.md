@@ -42,8 +42,8 @@ explanation. To summarize:
   necessary new dependencies and excludes optional
   recommendations. It respects APT's no-removal mode:
   ordinary `upgrade` does not remove packages, while
-  `dist-upgrade`, `full-upgrade` and the standalone helper can
-  replace automatic dependencies. The tool does not request
+  `dist-upgrade` and `full-upgrade` can replace automatic
+  dependencies. The tool does not request
   a separate autoremove cleanup.  If selective resolution
   fails, native APT falls back to its ordinary solver with
   manual-package and held-package protections retained.
@@ -64,9 +64,18 @@ This also covers `apt full-upgrade` and the corresponding
 `apt-get` commands. Explicit installs and removals use APT's
 stock solver. The default install leaves scheduling alone.
 
-For the standalone helper only, use `make install-helper`.
-See [`INSTALL.md`](INSTALL.md) for the optional daily pass
-and removal instructions.
+Use `make install-helper` to add a command-line frontend for
+previews and named upgrades. It uses the installed plugin.
+
+## Scheduled upgrades
+
+An optional systemd timer runs APT through the same solver
+daily at 07:30 or Sundays at 04:00 local time. It considers
+all configured sources, including third-party repositories.
+It leaves Debian's own unattended updates independent.
+
+See [`INSTALL.md`](INSTALL.md) for schedule selection,
+migration, preview and removal instructions.
 
 Requires Debian with APT 3.x (tested on 3.3.7), system Python 3 and
 `python3-apt`. No repositories or pins are installed automatically.
