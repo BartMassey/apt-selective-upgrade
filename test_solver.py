@@ -101,6 +101,124 @@ Dir::Bin::solvers:: "{adapter.parent}";
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
+    def configure_pins(self):
+        """Stage a mixed-release host whose ordinary candidate is testing."""
+        self.configure_apt()
+        self.preferences = self.root / 'etc/apt/preferences.d'
+        self.preferences.mkdir()
+        self.generated = self.preferences / '90-selective-stable'
+        self.generator = str(self.root / 'usr/local/libexec/apt-selective-pins')
+        (self.preferences / '10-admin').write_text(
+            'Package: *\nPin: release a=testing\nPin-Priority: 900\n')
+        (self.root / 'etc/apt/sources.list').write_text('')
+        for suite, number in [('stable', 1), ('testing', 3)]:
+            self.add_suite(suite, number)
+
+    def add_suite(self, suite, number):
+        with (self.root / 'etc/apt/sources.list').open('a') as sources:
+            sources.write(f'deb [trusted=yes] file:/{suite} ./\n')
+        prefix = self.root / 'lists' / f'_{suite}_._'
+        prefix.with_name(prefix.name + 'Release').write_text(
+            f'Origin: Debian\nSuite: {suite}\nCodename: {suite}\n')
+        prefix.with_name(prefix.name + 'Packages').write_text(''.join(
+            f'Package: {name}\nArchitecture: all\nVersion: {number}\n'
+            f'Filename: {name}.deb\nSize: 10\nDescription: Example\n\n'
+            for name in ('demo', 'other')))
+
+    def candidate(self, name='demo'):
+        output = self.simulate('apt-cache', 'policy', name).stdout
+        return output.split(b'Candidate: ')[1].split()[0]
+
+    def test_generated_defaults_and_explicit_install(self):
+        self.configure_pins()
+        self.assertEqual(self.candidate(), b'3')
+        preview = self.simulate(self.generator).stdout
+        self.simulate('apt-get', '-s', 'upgrade')
+        self.assertFalse(self.generated.exists())
+        self.simulate(self.generator, '--apply')
+        self.assertEqual(self.generated.read_bytes(), preview)
+        self.assertEqual(self.candidate(), b'1')
+        self.assertIn(b'Inst demo ', self.simulate('apt-get', '-s', 'install',
+                                                   'demo/testing').stdout)
+        self.simulate(self.generator, '--apply')
+        self.assertEqual(self.generated.read_bytes(), preview)
+        self.add_suite('stable-security', 2)
+        self.simulate(self.generator, '--apply')
+        self.assertEqual(self.candidate(), b'2')
+        self.assertIn(b'Inst demo ', self.simulate('apt-get', '-s', 'upgrade').stdout)
+
+    def test_generated_pins_opt_out_and_uninstall(self):
+        self.configure_pins()
+        self.simulate(self.generator, '--apply')
+        override = self.root / 'etc/apt/apt.conf.d/99-local'
+        override.write_text('APT::Selective-Upgrade::Generate-Pins "false";\n')
+        self.simulate(self.generator, '--apply')
+        self.assertFalse(self.generated.exists())
+        self.assertEqual(self.candidate(), b'3')
+        override.unlink()
+        self.simulate(self.generator, '--apply')
+        self.assertTrue(self.generated.exists())
+        self.install('uninstall')
+        self.assertFalse(self.generated.exists())
+        self.assertFalse(Path(self.generator).exists())
+        self.assertTrue((self.preferences / '10-admin').exists())
+
+    def test_generated_pins_local_overrides(self):
+        self.configure_pins()
+        self.simulate(self.generator, '--apply')
+        (self.preferences / '99-custom').write_text(
+            'Package: de*\nPin: release a=testing\nPin-Priority: 910\n\n'
+            'Package: src:other\nPin: release a=stable\nPin-Priority: -1\n')
+        self.simulate(self.generator, '--apply')
+        self.assertFalse(self.generated.exists())
+        self.assertEqual(self.candidate(), b'3')
+        self.generated.write_text('# local\n')
+        result = subprocess.run([self.generator, '--apply'], env=self.env,
+                                capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(self.install('uninstall', check=False).returncode, 0)
+        self.assertEqual(self.generated.read_text(), '# local\n')
+
+    def test_generated_pins_prune_automatic_held_and_ahead(self):
+        self.configure_pins()
+        self.simulate(self.generator, '--apply')
+        status = self.root / 'status'
+        status.write_text(status.read_text().replace('install ok', 'hold ok', 1))
+        (self.root / 'extended_states').write_text(
+            f'Package: other\nArchitecture: {apt_pkg.config.find("APT::Architecture")}\n'
+            'Auto-Installed: 1\n')
+        self.simulate(self.generator, '--apply')
+        self.assertFalse(self.generated.exists())
+        status.write_text(status.read_text().replace('hold ok', 'install ok')
+                          .replace('Version: 1', 'Version: 2'))
+        self.simulate(self.generator, '--apply')
+        self.assertFalse(self.generated.exists())
+
+    def test_update_hook_publishes_and_clears(self):
+        """Exercise APT's hook with isolated local files as a regular user."""
+        self.configure_pins()
+        hook = self.root / 'etc/apt/apt.conf.d/90selective-upgrade'
+        script = '/usr/local/libexec/apt-selective-pins'
+        self.assertIn(script + ' --hook', hook.read_text())
+        hook.write_text(hook.read_text().replace(script, self.generator)
+                        .replace(' --hook', ' --apply'))
+        sources = self.root / 'etc/apt/sources.list'
+        with sources.open('w') as output:
+            for suite in ('stable', 'testing'):
+                area = self.root / suite
+                area.mkdir()
+                for name in ('Release', 'Packages'):
+                    fixture = self.root / 'lists' / f'_{suite}_._{name}'
+                    (area / name).write_bytes(fixture.read_bytes())
+                output.write(f'deb [trusted=yes] file:{area} ./\n')
+        self.simulate('apt-get', 'update')
+        self.assertEqual(self.candidate(), b'1')
+        (self.root / 'etc/apt/apt.conf.d/99-local').write_text(
+            'APT::Selective-Upgrade::Generate-Pins "false";\n')
+        self.simulate('apt-get', 'update')
+        self.assertFalse(self.generated.exists())
+        self.assertEqual(self.candidate(), b'3')
+
     def test_default_install_routes_both_upgrade_commands(self):
         self.assertTrue((self.root / 'etc/apt/apt.conf.d/90selective-upgrade').is_file())
         self.assertFalse(self.systemd.exists())

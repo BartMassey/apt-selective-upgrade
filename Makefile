@@ -4,6 +4,7 @@ DATADIR ?= $(PREFIX)/share/apt-selective-upgrade
 
 SOLVERDIR = $(DESTDIR)/usr/lib/apt/solvers
 LIBEXECDIR = $(DESTDIR)/usr/local/libexec
+PINFILE = $(DESTDIR)/etc/apt/preferences.d/90-selective-stable
 APTCONFDIR = $(DESTDIR)/etc/apt/apt.conf.d
 SYSTEMDDIR = $(DESTDIR)/etc/systemd/system
 SCHEDULE ?= daily
@@ -15,7 +16,7 @@ LEGACY_HOOK = $(SYSTEMDDIR)/apt-daily-upgrade.service.d/selective-upgrades.conf
 .PHONY: install-system install-solver install-unattended
 .PHONY: uninstall-system uninstall-solver uninstall-unattended
 help:
-	@echo "sudo make install         Enable selective apt upgrade and apt dist-upgrade"
+	@echo "sudo make install         Enable selective upgrades and automatic stable pins"
 	@echo "sudo make uninstall       Remove the native APT solver integration"
 	@echo "make install-helper       Install the optional solver frontend"
 	@echo "make link                 Link the helper to this source checkout"
@@ -47,11 +48,15 @@ uninstall: uninstall-solver
 install-system: install-unattended
 
 install-solver:
-	install -d "$(SOLVERDIR)" "$(APTCONFDIR)"
+	install -d "$(SOLVERDIR)" "$(APTCONFDIR)" "$(LIBEXECDIR)"
+	install -m 755 apt-selective-pins "$(LIBEXECDIR)/apt-selective-pins"
 	install -m 755 selective-upgrade-solver "$(SOLVERDIR)/selective-upgrade"
 	ln -sfn selective-upgrade "$(SOLVERDIR)/selective-upgrade-targets"
 	install -m 644 apt-selective-upgrade.conf "$(DESTDIR)/etc/apt/apt-selective-upgrade.conf"
 	install -m 644 90selective-upgrade "$(APTCONFDIR)/90selective-upgrade"
+ifeq ($(DESTDIR),)
+	"$(LIBEXECDIR)/apt-selective-pins" --apply
+endif
 
 install-unattended: check-schedule install-solver
 	install -d "$(SYSTEMDDIR)" "$(LIBEXECDIR)"
@@ -74,6 +79,8 @@ endif
 uninstall-system: uninstall-unattended uninstall-solver
 
 uninstall-solver:
+	./apt-selective-pins --remove "$(PINFILE)"
+	rm -f "$(LIBEXECDIR)/apt-selective-pins"
 	rm -f "$(APTCONFDIR)/90selective-upgrade" "$(SOLVERDIR)/selective-upgrade" \
 	    "$(SOLVERDIR)/selective-upgrade-targets" "$(DESTDIR)/etc/apt/apt-selective-upgrade.conf"
 

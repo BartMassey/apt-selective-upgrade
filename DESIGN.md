@@ -38,8 +38,40 @@ upgrades as well. Explicit install and remove requests use
 stock APT, so users can intentionally change tracks.
 
 Other packages continue to follow the existing candidate policy. This
-rule does not globally prefer unstable over testing, alter repository
-pins, or proactively downgrade manual packages.
+rule leaves global repository priorities in place and avoids
+proactive manual downgrades.
+
+## Publishing stable choices
+
+The EDSP adapter is read-only. It can run during simulations
+and failed trials, and it sees APT's already-built policy.
+A separate helper publishes preferences on live installation
+and at `APT::Update::Post-Invoke-Success`. The hook uses the
+system's configured indexes, including any retained by APT
+on a partial refresh. Changes between refreshes take effect
+on the next run. The [opt-out](INSTALL.md#opt-out-or-re-enable)
+affects publishing alone.
+
+Each run evaluates the main preferences and a temporary view
+of the fragments excluding the generated file. This keeps
+the previous run from hiding a disagreement. The generator
+compares the ordinary candidate with the solver's stable
+choice by priority, then Debian version. An independent APT
+policy probe detects existing specific matches, including
+source and wildcard rules, before proposing any pins.
+
+For each disagreement, try raising lower, uniformly positive
+Debian stable suite priorities to one above the ordinary
+candidate's priority. The ceiling is 999. Already higher
+security priorities stay higher. Release pins allow future
+updates and apply only to the selected binary architecture.
+A second policy check must produce the intended candidate.
+Ambiguous cases can therefore remain visible to ordinary APT.
+
+Generated rules are grouped by release and priority. Refresh
+replaces the file atomically after calculation, or removes it
+when empty. A checksum protects local edits during refresh
+and uninstall. No other preferences file is written.
 
 ## Native solver integration
 

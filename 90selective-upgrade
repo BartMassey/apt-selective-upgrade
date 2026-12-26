@@ -1,3 +1,9 @@
 // Use the selective EDSP adapter for native upgrade commands.
 APT::Solver "selective-upgrade";
 APT::Get::Upgrade-Allow-New "true";
+
+// Refresh preferences outside the solver. Set
+// APT::Selective-Upgrade::Generate-Pins "false"; to opt out.
+APT::Update::Post-Invoke-Success {
+  "if test -x /usr/local/libexec/apt-selective-pins; then /usr/local/libexec/apt-selective-pins --hook; fi";
+};

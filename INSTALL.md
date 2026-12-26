@@ -3,13 +3,15 @@
 ## Requirements
 
 - Debian with APT 3.x and its solver 3.0 (tested on APT 3.3.7).
-- System Python 3 and `python3-apt`.
+- System Python 3, `python3-apt` and `apt-utils` (solver3).
 - Make, for the installation targets.
 - For scheduled upgrades, install systemd. Debian’s own
   unattended-upgrades service is optional.
 
-The project does not add repositories or change APT preferences. Set up
-your sources and pins before using it.
+Set up sources and site preferences before installation.
+The project adds no repositories. Automatic package-specific
+stable preferences are enabled by default. See the
+[opt-out](#opt-out-or-re-enable) before installing.
 
 ## Suggested pinning
 
@@ -94,7 +96,7 @@ apt -s dist-upgrade
 ```
 
 `sudo make install-solver` remains an equivalent command.
-The installation leaves existing timers and pins untouched.
+Existing timers and administrator preference files stay intact.
 To check the active solver, run the following command and
 look for `Solver='selective-upgrade'`.
 
@@ -106,6 +108,59 @@ apt-config shell Solver APT::Solver
 solver automatically, as do `apt full-upgrade` and the
 corresponding `apt-get` commands. The adapter passes explicit
 install and remove requests through to APT's stock solver.
+
+### Automatic stable preferences (default on)
+
+A live install and APT's successful index refresh hook run
+`/usr/local/libexec/apt-selective-pins --apply` or its hook
+equivalent. The generator owns one optional file,
+`/etc/apt/preferences.d/90-selective-stable`. An empty result
+removes that file. Staged installs with `DESTDIR` leave the
+first refresh to the target host.
+
+The generator considers installed, manually selected, unheld
+packages. When Debian stable, stable-security or stable-updates
+offers an eligible version at least as new as the installed
+one, the solver prefers that track. If APT already agrees, no
+extra pin is needed. Otherwise the generator tries to make
+ordinary APT use the same candidate. It skips packages with
+matching specific administrator pins. It never sets dpkg
+holds. See [DESIGN.md](DESIGN.md) for priority limits.
+
+The generated preferences affect package listings, ordinary
+installs and other APT clients system-wide. Explicit requests
+such as `apt install PACKAGE/testing` still select that release
+when dependencies allow. Solver simulations never write pins.
+After changing package marks, releases or administrator pins,
+refresh immediately or wait for the next index update.
+
+```sh
+/usr/local/libexec/apt-selective-pins         # preview
+sudo /usr/local/libexec/apt-selective-pins --apply
+apt-cache policy PACKAGE
+```
+
+#### Opt out or re-enable
+
+To keep selective upgrades without publishing preferences,
+create `/etc/apt/apt.conf.d/99selective-local` with this line.
+You can do this before installation.
+
+```text
+APT::Selective-Upgrade::Generate-Pins "false";
+```
+
+Run `sudo /usr/local/libexec/apt-selective-pins --apply`
+to remove generated pins now, or wait for the next successful
+index refresh. Remove that line and repeat the command to
+re-enable generation. Use persistent configuration because
+the hook runs in a separate process and does not inherit
+one-off APT command-line settings.
+
+Keep local pins in a separate file. Changes to the generated
+file stop refresh and uninstall for review. Move any local
+rules to their own file and move the edited file out of
+`preferences.d` before retrying.
 
 ### Optional scheduled upgrades
 
@@ -235,7 +290,9 @@ sudo systemctl daemon-reload
 Run `sudo make uninstall` to remove the solver and profile.
 After disabling the timer, `sudo make uninstall-system` can
 remove both integrations together. Reload systemd afterward.
-These commands leave Debian's timers and package pins alone.
+Removing the solver also removes its generated preferences,
+update hook and generator. Debian's timers, administrator pins
+and local opt-out settings remain in place.
 
 ## Development
 

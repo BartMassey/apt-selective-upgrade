@@ -48,6 +48,23 @@ explanation. To summarize:
   fails, native APT falls back to its ordinary solver with
   manual-package and held-package protections retained.
 
+## Automatic stable preferences (default on)
+
+Installation and successful APT index refreshes publish
+package-specific stable preferences when ordinary APT and
+the solver disagree. This affects listings, ordinary installs
+and other APT clients. The generator skips held and automatic
+packages and respects matching administrator pins. It writes
+only `/etc/apt/preferences.d/90-selective-stable`. Explicit
+`apt install PACKAGE/testing` requests remain available.
+
+To opt out, put `APT::Selective-Upgrade::Generate-Pins "false";`
+in `/etc/apt/apt.conf.d/99selective-local`. After installation,
+run `sudo /usr/local/libexec/apt-selective-pins --apply` to
+clear generated pins immediately. Selective upgrades continue.
+See [installation instructions](INSTALL.md#opt-out-or-re-enable)
+for previews, re-enabling and removal.
+
 ## Installation
 
 The default install enables the selective solver system-wide
@@ -77,8 +94,8 @@ It leaves Debian's own unattended updates independent.
 See [`INSTALL.md`](INSTALL.md) for schedule selection,
 migration, preview and removal instructions.
 
-Requires Debian with APT 3.x (tested on 3.3.7), system Python 3 and
-`python3-apt`. No repositories or pins are installed automatically.
+Requires Debian with APT 3.x, `apt-utils`, system Python 3
+and `python3-apt`. Tested on APT 3.0.4 and 3.3.9.
 
 ## Caveats
 
