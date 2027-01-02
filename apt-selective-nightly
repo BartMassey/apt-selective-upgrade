@@ -1,0 +1,234 @@
+#!/usr/bin/python3 -I
+"""Check selective upgrade replacements on the exact APT cache we commit."""
+import argparse
+from contextlib import nullcontext
+import os
+import re
+import sys
+import syslog
+
+import apt
+import apt_pkg
+
+
+class Blocked(Exception):
+    """An unsafe proposal must never reach the package manager."""
+
+
+def held(pkg):
+    return pkg._pkg.selected_state == apt_pkg.SELSTATE_HOLD
+
+
+def protected(pkg):
+    return (held(pkg) or pkg.essential or
+            pkg.installed.record.get('Protected', '').lower() == 'yes')
+
+
+def direct(version):
+    """Unambiguous hard dependencies, excluding OR alternatives."""
+    return {group[0].name for group in version.get_dependencies('Depends', 'PreDepends')
+            if len(group) == 1}
+
+
+def declares(old, new):
+    """Only concrete, version-applicable takeover declarations count."""
+    def matches(*types):
+        return any(d.name == old.name and (not d.relation or apt_pkg.check_dep(
+            old.installed.version, d.relation, d.version))
+            for group in new.candidate.get_dependencies(*types) for d in group)
+
+    return (old.name != new.name and old.name in new.candidate.provides and matches('Replaces')
+            and matches('Conflicts', 'Breaks'))
+
+
+def transitional(version, successor):
+    """A single-purpose oldlibs package redirects to its only hard dependency."""
+    deps = version.get_dependencies('Depends', 'PreDepends')
+    return ((version.section or '').split('/')[-1] == 'oldlibs' and len(deps) == 1
+            and len(deps[0]) == 1 and deps[0][0].name == successor.name)
+
+
+def dependents(raw):
+    return {dep.parent_pkg.get_fullname() for dep in raw.rev_depends_list
+            if dep.dep_type in ('Depends', 'PreDepends')
+            and dep.parent_pkg.current_ver == dep.parent_ver}
+
+
+def abi_successor(old, new, upgrades):
+    """Require a common library family and a real consumer migrating to it."""
+    pattern = r'(lib.+?)([0-9]+(?:\.[0-9]+)*)(?:t64)?'
+    a, b = (re.fullmatch(pattern, p.name) for p in (old, new))
+    if not (a and b and a[1] == b[1] and apt_pkg.version_compare(b[2], a[2]) > 0
+            and old.installed.source_name == new.candidate.source_name
+            and (old.installed.section or '').split('/')[-1] == 'libs'
+            and (new.candidate.section or '').split('/')[-1] == 'libs'
+            and apt_pkg.version_compare(new.candidate.version, old.installed.version) > 0):
+        return False
+    consumers = dependents(old._pkg)
+    moved = set()
+    for pkg in upgrades:
+        before, after = direct(pkg.installed), direct(pkg.candidate)
+        if old.name in before - after and new.name in after - before:
+            moved.add(pkg.fullname)
+    return bool(consumers) and consumers == moved
+
+
+def compatible(old, new):
+    return (old._pkg.architecture == new._pkg.architecture and not held(new)
+            and new.candidate and new.candidate.policy_priority > 0)
+
+
+def manual_renames(cache):
+    """Let the solver consider only explicit, unique manual rename candidates."""
+    pairs = {}
+    for raw in cache._cache.packages:
+        if not raw.current_ver or cache._depcache.is_auto_installed(raw):
+            continue
+        replacements = {d.parent_pkg.get_fullname() for d in raw.rev_depends_list
+                        if d.dep_type == 'Replaces' and d.parent_pkg != raw}
+        if not replacements and not raw.name.startswith('lib'):
+            continue
+        old = cache[raw.get_fullname()]
+        if old.is_upgradable or protected(old):
+            continue
+        consumers = [cache[k] for k in dependents(raw) if cache[k].is_upgradable]
+        if raw.name.startswith('lib'):
+            for consumer in consumers:
+                for dep in direct(consumer.candidate) - direct(consumer.installed):
+                    replacements.add(f'{dep}:{raw.architecture}')
+        matches = set()
+        for key in replacements:
+            if key not in cache:
+                continue
+            new = cache[key]
+            if not new.is_installed and compatible(old, new) and (
+                    declares(old, new) or abi_successor(old, new, consumers)):
+                matches.add(new.fullname)
+        if len(matches) == 1:
+            pairs[old.fullname] = matches.pop()
+    return pairs
+
+
+def validate(cache, manual):
+    """Require an independent one-to-one match for every proposed removal."""
+    changes = cache.get_changes()
+    removed = [p for p in changes if p.marked_delete]
+    added = [p for p in changes if not p.is_installed and p.marked_install]
+    upgrades = [p for p in changes if p.is_installed and p.marked_upgrade]
+    if cache.broken_count or any(held(p) or p.marked_downgrade for p in changes):
+        raise Blocked('broken dependencies, hold change or downgrade')
+    pairs = {}
+    for old in removed:
+        if protected(old):
+            raise Blocked(old.fullname)
+        matches = [new for new in added if compatible(old, new) and (
+            declares(old, new) or transitional(old.installed, new)
+            or abi_successor(old, new, upgrades))]
+        if len(matches) != 1 or matches[0].fullname in pairs.values():
+            raise Blocked(old.fullname)
+        successor = matches[0].fullname
+        if old.fullname in manual and manual[old.fullname] != successor:
+            raise Blocked(old.fullname)
+        pairs[old.fullname] = successor
+    # Most Debian renames leave a transitional stub installed.
+    for old in upgrades:
+        if (old.candidate.section or '').split('/')[-1] != 'oldlibs':
+            continue
+        for new in added:
+            if (compatible(old, new) and transitional(old.candidate, new)
+                    and not transitional(old.installed, new)):
+                pairs[old.fullname] = new.fullname
+    return pairs
+
+
+def solve(cache, replacements):
+    manual = manual_renames(cache) if replacements else {}
+    originally_manual = {raw.get_fullname() for raw in cache._cache.packages
+                         if raw.current_ver and not cache._depcache.is_auto_installed(raw)}
+    # These are in-memory proposal marks only. Restore every retained package.
+    for name in manual:
+        cache[name].mark_auto(True)
+    cache.upgrade(dist_upgrade=replacements)
+    for name in manual:
+        if not cache[name].marked_delete:
+            cache[name].mark_auto(False)
+    pairs = validate(cache, manual)
+    for pkg in cache.get_changes():
+        if pkg.marked_delete and (not replacements or
+                                  (pkg.fullname in originally_manual and pkg.fullname not in manual)):
+            raise Blocked(pkg.fullname)
+    transfers = set()
+    for old, new in pairs.items():
+        if old in originally_manual:
+            cache[new].mark_auto(False)
+            transfers.add(new)
+    return pairs, transfers
+
+
+def event(message, apply):
+    print(message, flush=True)
+    if apply:
+        syslog.openlog('apt-selective-policy')
+        syslog.syslog(syslog.LOG_NOTICE, message)
+
+
+def run(apply, required):
+    cache = apt.Cache(memonly=True)
+    if cache.broken_count or cache.dpkg_journal_dirty:
+        raise SystemExit('Repair the existing dpkg/APT state before upgrading.')
+    try:
+        pairs, transfers = solve(cache, True)
+    except Blocked as exc:
+        event(f'Selective blocked: {exc}', apply)
+        cache = apt.Cache(memonly=True)
+        pairs, transfers = solve(cache, False)
+    changes = cache.get_changes()
+    expected = {p.fullname: None if p.marked_delete else p.candidate.version for p in changes}
+    for name, version in sorted(expected.items()):
+        print(f'Plan: {name} {version or "remove"}')
+    for old, new in pairs.items():
+        suffix = ' (manual)' if new in transfers else ''
+        print(f'Plan replacement: {old} -> {new}{suffix}')
+    counts = (sum(p.is_installed and p.marked_upgrade for p in changes),
+              sum(not p.is_installed for p in changes),
+              sum(p.marked_delete for p in changes),
+              sum(p.is_upgradable and p.fullname not in expected for p in cache))
+    if required and set(required) != {f'{k}={v or "remove"}' for k, v in expected.items()}:
+        raise SystemExit('Plan differs from expected transaction. Nothing installed.')
+    if apply and changes:
+        sys.stdout.flush()
+        if not cache.commit(allow_unauthenticated=False):
+            raise SystemExit('APT commit failed')
+        actual = apt.Cache(memonly=True)
+        for name, version in expected.items():
+            installed = actual[name].installed if name in actual else None
+            if (installed.version if installed else None) != version:
+                raise SystemExit(f'Unexpected installed state for {name}')
+        if actual.broken_count or any(actual[n].is_auto_installed for n in transfers):
+            raise SystemExit('Failed dependency or manual mark verification')
+        for old, new in pairs.items():
+            event(f'Selective replaced: {old} -> {new}', apply)
+    print('%d upgraded, %d newly installed, %d to remove and %d not upgraded.' % counts)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--expect', action='append', metavar='NAME:ARCH=VERSION',
+                        help='require exactly these changes, using remove for deletions')
+    args = parser.parse_args()
+    if args.apply and os.geteuid():
+        parser.error('--apply requires root')
+    apt_pkg.read_config_file(apt_pkg.config, apt_pkg.config.find_dir('Dir::Etc')
+                             + 'apt-selective-upgrade.conf')
+    apt_pkg.config.set('APT::Solver', 'selective-upgrade-nightly')
+    apt_pkg.config.set('APT::Get::Remove', 'true')
+    apt_pkg.config.set('APT::Get::AutomaticRemove', 'false')
+    os.environ['DEBIAN_FRONTEND'] = 'noninteractive'
+    os.environ.setdefault('NEEDRESTART_MODE', 'l')
+    with apt_pkg.SystemLock() if args.apply else nullcontext():
+        run(args.apply, args.expect)
+
+
+if __name__ == '__main__':
+    main()

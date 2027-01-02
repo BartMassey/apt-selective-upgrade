@@ -109,6 +109,26 @@ solver automatically, as do `apt full-upgrade` and the
 corresponding `apt-get` commands. The adapter passes explicit
 install and remove requests through to APT's stock solver.
 
+### Debian unattended-upgrades
+
+The solver installation includes a cleanup plugin at
+`/etc/unattended-upgrades/plugins/apt_selective_gc.py`.
+It does not install or enable unattended-upgrades. When
+Debian's job runs with the selective solver, the plugin
+recalculates unused packages before each cleanup snapshot.
+Existing cleanup preferences and schedules remain in effect.
+
+The plugin relies on the private `get_auto_removable`
+function in unattended-upgrades 2.12 and 2.14. Recheck
+compatibility after upgrading unattended-upgrades. On a
+host with that service installed, run the following and
+look for `Selective APT refreshed cleanup marks` in the
+debug output, even when no upgrades are available.
+
+```sh
+sudo unattended-upgrade --dry-run --debug
+```
+
 ### Automatic stable preferences (default on)
 
 A live install and APT's successful index refresh hook run
@@ -203,8 +223,8 @@ The scheduled job considers **all configured APT sources**,
 including third-party repositories. Debian's unattended-upgrades
 origin filters only govern Debian's own job. Review your pins
 and the simulation before enabling the timer. The job allows new
-dependencies, forbids removals and held-package changes, and
-refuses unattended downgrades. It uses dpkg's default conffile
+dependencies and [verified replacements](DESIGN.md#scheduled-replacement-policy).
+It rejects held-package changes and unattended downgrades. It uses dpkg's default conffile
 decision and keeps the existing file when there is no default.
 It never requests a reboot.
 
@@ -217,8 +237,8 @@ hook no longer runs. The new timer needs explicit activation.
 Debian's daily service keeps its own timer and policy.
 
 The installer updates `/usr/local/libexec/apt-selective-upgrade`
-for existing scripts and previews. The service calls APT
-directly. Refresh copied user helpers with `make install-helper`.
+for existing scripts and previews. The service runs the guarded
+nightly transaction through Python APT. Refresh copied user helpers with `make install-helper`.
 Linked helpers follow the checkout.
 
 ### Optional command-line helper
@@ -244,7 +264,16 @@ A named request may bring in dependencies. If the requested
 candidate conflicts with a protected package, the command
 fails without trying unrelated upgrades. The compatibility
 option `--unattended` runs the scheduled upgrade as root with
-the existing indexes. The timer invokes APT directly.
+the existing indexes. The service uses the same runner.
+The profile alone retains conservative defaults. Use the
+runner for the full replacement policy.
+
+For a guarded trial, pass one `--expect NAME:ARCH=VERSION`
+argument per planned change to
+`/usr/local/libexec/apt-selective-nightly`. Use `remove`
+as the version for a removal. If the complete plan differs,
+the command stops before installation. Add `--apply` as root
+only after reviewing the preview.
 
 For the optional Bash shortcut `apt selective-upgrade`, source
 `~/.local/share/apt-selective-upgrade/bash-integration.sh`
@@ -260,11 +289,12 @@ Ordinary `apt upgrade` respects APT's no-removal mode. To resolve package
 transitions that require replacing an automatic dependency, preview
 `apt -s dist-upgrade`, then use `sudo apt dist-upgrade` if
 appropriate.
-The scheduled job and named helper requests forbid removals.
+Named helper requests forbid removals. The separate scheduled
+runner checks every removal for a verified successor.
 Manual, held and essential packages remain protected even in
 the native upgrade fallback.
 
-Downgrades are permitted only for packages marked automatic by APT.
+Interactive downgrades are limited to automatic packages.
 A manually installed package returns to the stable upgrade track once its
 installed version or a newer one is available in stable.
 To inspect those marks or protect a particular package:
@@ -291,8 +321,9 @@ Run `sudo make uninstall` to remove the solver and profile.
 After disabling the timer, `sudo make uninstall-system` can
 remove both integrations together. Reload systemd afterward.
 Removing the solver also removes its generated preferences,
-update hook and generator. Debian's timers, administrator pins
-and local opt-out settings remain in place.
+update hook, generator and unattended cleanup plugin.
+Debian's timers, administrator pins and local opt-out
+settings remain in place.
 
 ## Development
 

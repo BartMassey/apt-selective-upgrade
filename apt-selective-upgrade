@@ -50,7 +50,8 @@ def main():
 
     command = ['/usr/bin/apt-get']
     if scheduled:
-        command += ['-c', '/etc/apt/apt-selective-upgrade.conf', 'upgrade']
+        runner = ['/usr/local/libexec/apt-selective-nightly']
+        return subprocess.call(runner + (['--apply'] if args.unattended else []))
     else:
         command += ['--no-install-recommends', '--no-remove',
                     '-o', 'APT::Get::Assume-Yes=false']
@@ -65,10 +66,6 @@ def main():
         else:
             command += ['-o', 'APT::Solver=selective-upgrade', '--with-new-pkgs', 'upgrade']
 
-    if args.unattended:
-        return subprocess.call([command[0], '-y', *command[1:]],
-                               env=dict(os.environ, DEBIAN_FRONTEND='noninteractive',
-                                        NEEDRESTART_MODE='l'))
     status = subprocess.call([command[0], '-s', *command[1:]])
     if status or not args.apply:
         return status

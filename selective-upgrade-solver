@@ -51,6 +51,7 @@ class Scenario:
         self.held = set()
         self.automatic = set()
         self.essential = set()
+        self.nightly = request.get(b'Solver') == b'selective-upgrade-nightly'
         self.forbid_remove = request.get(b'Forbid-Remove') == b'yes'
         self.installed_ids = {}
         self.ids = {}
@@ -97,7 +98,7 @@ class Scenario:
                         and compare(self.candidates[name], version) > 0}
 
     def permitted_downgrade(self, name, version):
-        return (name in self.automatic and name not in self.held
+        return (not self.nightly and name in self.automatic and name not in self.held
                 and name in self.installed and compare(version, self.installed[name]) < 0)
 
     def valid_removals(self, output):
@@ -205,22 +206,31 @@ def main():
         return subprocess.run(STOCK, input=raw).returncode
     scenario = Scenario(raw)
     protected = STOCK + PROTECT_MANUAL
-    selective = protected + ['-o', 'APT::Solver::Strict-Pinning=false',
-                             '-o', 'APT::Install-Recommends=false']
+    # Both the selective pass and the nightly fallback must suppress
+    # recommends. The separate stock solver reads its own APT config.
+    optional_off = ['-o', 'APT::Install-Recommends=false']
+    selective = protected + ['-o', 'APT::Solver::Strict-Pinning=false'] + optional_off
+    if scenario.nightly:
+        if not scenario.targets:
+            return 0
+        protected = protected + optional_off
     if targeted:
         # Keep the helper's exact satisfy dependencies. Never expand a
         # named request into an upgrade of all installed candidates.
         scenario.forbid_remove = True
     elif scenario.targets and request.get(b'Forbid-New-Install') != b'yes':
-        trial = subprocess.run(selective + ['-o', 'Debug::APT::Solver=1'],
-                               input=scenario.prepare(True), capture_output=True)
-        if successful(trial, scenario):
-            completed = scenario.complete_solution(trial.stdout, trial.stderr)
-            if completed is not None:
-                sys.stdout.buffer.write(completed)
-                return 0
-        print('Selective trial failed or could not be verified. Retrying without downgrades.',
-              file=sys.stderr)
+        # The nightly runner forbids all downgrades. It never needs the
+        # trace-based workaround for missing downgrade rows.
+        if not scenario.nightly:
+            trial = subprocess.run(selective + ['-o', 'Debug::APT::Solver=1'],
+                                   input=scenario.prepare(True), capture_output=True)
+            if successful(trial, scenario):
+                completed = scenario.complete_solution(trial.stdout, trial.stderr)
+                if completed is not None:
+                    sys.stdout.buffer.write(completed)
+                    return 0
+            print('Selective trial failed or could not be verified. Retrying without downgrades.',
+                  file=sys.stderr)
         trial = subprocess.run(selective, input=scenario.prepare(False),
                                stdout=subprocess.PIPE)
         if successful(trial, scenario):

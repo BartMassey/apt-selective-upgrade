@@ -23,10 +23,11 @@ explanation. To summarize:
   testing or unstable across the system by changing global
   pins.
 
-- **Manually installed packages:** Never remove or downgrade
-  them during selective upgrades or their ordinary-solver
-  fallback. Once the installed version or a newer version is
-  available in stable, follow stable for subsequent
+- **Manually installed packages:** Interactive selective
+  upgrades and their fallback preserve manual packages.
+  Scheduled upgrades can transfer a manual mark to a
+  verified successor. Once stable offers the installed
+  version or a newer one, follow stable for subsequent
   upgrades, even if testing or unstable offers a newer
   version. No reinstall is needed when the same version
   reaches stable. Until then, follow the configured APT
@@ -81,10 +82,26 @@ This also covers `apt full-upgrade` and the corresponding
 `apt-get` commands. Explicit installs and removals use APT's
 stock solver. The default install leaves scheduling alone.
 
+The default install also corrects unused dependency checks
+in Debian's unattended-upgrades when the selective solver
+is active. See [unattended cleanup](DESIGN.md#unattended-cleanup).
+
 Use `make install-helper` to add a command-line frontend for
 previews and named upgrades. It uses the installed plugin.
 
 ## Scheduled upgrades
+
+The scheduled runner allows a removal only as part of a
+verified replacement. It recognizes explicit renames,
+single-dependency transitional packages and versioned library
+changes where the installed consumers migrate together.
+Ambiguous proposals trigger a retry without removals.
+Holds, essential and protected packages stay protected.
+No automatic cleanup, downgrades or reboots are requested.
+
+Preview with `apt-selective-upgrade --unattended-preview`.
+See the [replacement policy](DESIGN.md#scheduled-replacement-policy)
+for matching rules, manual marks, logging and limitations.
 
 An optional systemd timer runs APT through the same solver
 daily at 07:30 or Sundays at 04:00 local time. It considers

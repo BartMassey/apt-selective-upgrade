@@ -6,6 +6,7 @@ SOLVERDIR = $(DESTDIR)/usr/lib/apt/solvers
 LIBEXECDIR = $(DESTDIR)/usr/local/libexec
 PINFILE = $(DESTDIR)/etc/apt/preferences.d/90-selective-stable
 APTCONFDIR = $(DESTDIR)/etc/apt/apt.conf.d
+UUPLUGIN = $(DESTDIR)/etc/unattended-upgrades/plugins/apt_selective_gc.py
 SYSTEMDDIR = $(DESTDIR)/etc/systemd/system
 SCHEDULE ?= daily
 UNIT = apt-selective-upgrade
@@ -48,10 +49,13 @@ uninstall: uninstall-solver
 install-system: install-unattended
 
 install-solver:
+	install -D -m 644 apt_selective_gc.py "$(UUPLUGIN)"
 	install -d "$(SOLVERDIR)" "$(APTCONFDIR)" "$(LIBEXECDIR)"
+	install -m 755 apt-selective-nightly "$(LIBEXECDIR)/apt-selective-nightly"
 	install -m 755 apt-selective-pins "$(LIBEXECDIR)/apt-selective-pins"
 	install -m 755 selective-upgrade-solver "$(SOLVERDIR)/selective-upgrade"
 	ln -sfn selective-upgrade "$(SOLVERDIR)/selective-upgrade-targets"
+	ln -sfn selective-upgrade "$(SOLVERDIR)/selective-upgrade-nightly"
 	install -m 644 apt-selective-upgrade.conf "$(DESTDIR)/etc/apt/apt-selective-upgrade.conf"
 	install -m 644 90selective-upgrade "$(APTCONFDIR)/90selective-upgrade"
 ifeq ($(DESTDIR),)
@@ -80,7 +84,8 @@ uninstall-system: uninstall-unattended uninstall-solver
 
 uninstall-solver:
 	./apt-selective-pins --remove "$(PINFILE)"
-	rm -f "$(LIBEXECDIR)/apt-selective-pins"
+	rm -f "$(LIBEXECDIR)/apt-selective-pins" "$(UUPLUGIN)"
+	rm -f "$(LIBEXECDIR)/apt-selective-nightly" "$(SOLVERDIR)/selective-upgrade-nightly"
 	rm -f "$(APTCONFDIR)/90selective-upgrade" "$(SOLVERDIR)/selective-upgrade" \
 	    "$(SOLVERDIR)/selective-upgrade-targets" "$(DESTDIR)/etc/apt/apt-selective-upgrade.conf"
 

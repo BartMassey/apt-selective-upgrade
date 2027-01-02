@@ -45,6 +45,25 @@ TRACE = (b'[1] Install:application:amd64=2 (application:amd64)\n'
 OUTPUT = b'Install: 2\n\n'
 
 
+class CleanupMarks(unittest.TestCase):
+    def test_restores_solver_on_failure_and_leaves_other_solvers_alone(self):
+        import apt_selective_gc as plugin
+        from unittest.mock import Mock, patch
+
+        cache = Mock()
+        cache.actiongroup.side_effect = RuntimeError('cache failure')
+        with patch.object(plugin.apt_pkg, 'config') as config:
+            config.find.return_value = '3.0'
+            plugin.refresh_marks(cache)
+            cache.actiongroup.assert_not_called()
+            config.set.assert_not_called()
+            config.find.return_value = 'selective-upgrade'
+            with self.assertRaisesRegex(RuntimeError, 'cache failure'):
+                plugin.refresh_marks(cache)
+            self.assertEqual([call.args for call in config.set.call_args_list],
+                             [('APT::Solver', '3.0'), ('APT::Solver', 'selective-upgrade')])
+
+
 class NativeInstall(unittest.TestCase):
     """Exercise real APT with a staged plugin and an offline package list."""
 
@@ -128,6 +147,61 @@ Dir::Bin::solvers:: "{adapter.parent}";
     def candidate(self, name='demo'):
         output = self.simulate('apt-cache', 'policy', name).stdout
         return output.split(b'Candidate: ')[1].split()[0]
+
+    def test_unattended_cleanup_snapshots(self):
+        """New dependencies stay needed, while replaced ones become unused."""
+        self.configure_apt()
+        plugin = self.root / 'etc/unattended-upgrades/plugins/apt_selective_gc.py'
+        self.assertTrue(plugin.is_file())
+        # Exercise the installed plugin in another process so neither the
+        # APT config nor the unattended-upgrades hook leaks across tests.
+        self.simulate('/usr/bin/python3', '-IB', '-c', r"""
+import apt
+import apt_pkg
+from pathlib import Path
+import runpy
+import sys
+
+plugin = Path(sys.argv[1])
+root = plugin.parents[3]
+status = root / 'status'
+solver = 'selective-upgrade'
+assert apt_pkg.config.find('APT::Solver') == solver
+def write_packages(current, binaries):
+    def stanza(name, depends=''):
+        return (f'Package: {name}\nStatus: install ok installed\nVersion: 1\n'
+                'Architecture: all\n' + depends + 'Description: test\n\n')
+    status.write_text(stanza('meta', f'Depends: {current}\n')
+                      + ''.join(stanza(name) for name in binaries))
+    (root / 'extended_states').write_text(''.join(
+        f'Package: {name}\nArchitecture: {apt_pkg.config.find("APT::Architecture")}\n'
+        'Auto-Installed: 1\n\n' for name in binaries))
+
+def get_auto_removable(cache):
+    assert apt_pkg.config.find('APT::Solver') == solver
+    return {p.name for p in cache if p.is_auto_removable}
+
+activate = runpy.run_path(str(plugin))['UnattendedUpgradesPluginSelectiveGC']
+activate()
+installed = get_auto_removable
+activate()
+assert get_auto_removable is installed
+apt_pkg.config.set('APT::NeverAutoRemove::', '^protected-old$')
+binaries = ['previous', 'orphan', 'protected-old']
+write_packages('previous', binaries)
+cache = apt.Cache(memonly=True)
+before = get_auto_removable(cache)
+assert before == {'orphan'}, before
+write_packages('current', binaries + ['current'])
+cache.open(None)
+after = get_auto_removable(cache)
+assert after - before == {'previous'}, after
+assert not cache.get_changes()
+assert apt_pkg.config.find('APT::Solver') == solver
+""", str(plugin))
+        self.assertFalse(self.request.exists(), 'garbage collection ran a solver')
+        self.install('uninstall')
+        self.assertFalse(plugin.exists())
 
     def test_generated_defaults_and_explicit_install(self):
         self.configure_pins()
@@ -219,6 +293,115 @@ Dir::Bin::solvers:: "{adapter.parent}";
         self.assertFalse(self.generated.exists())
         self.assertEqual(self.candidate(), b'3')
 
+    def transition(self, kind='abi', protected='', manual=False, successor='libdemo2'):
+        self.configure_apt()
+        (self.root / 'updates').mkdir()
+        (self.root / 'etc/apt/preferences.d').mkdir()
+        name = 'libdemo1' if kind == 'abi' else 'old-tool'
+        source = 'demo' if kind == 'abi' else 'tools'
+        def stanza(pkg, ver, installed, extra='', section='libs'):
+            state = 'hold' if extra == 'hold' else 'install'
+            if state == 'hold':
+                extra = ''
+            record = f'Status: {state} ok installed\n' if installed else (
+                f'Filename: {pkg}.deb\nSize: 10\n')
+            return (f'Package: {pkg}\nArchitecture: amd64\nVersion: {ver}\n'
+                    f'Section: {section}\nSource: {source}\n{record}{extra}'
+                    'Description: Offline fixture\n\n')
+        status = (stanza('app', 1, True, f'Depends: {name}\n')
+                  + stanza(name, 1, True, protected)
+                  + stanza('independent', 1, True))
+        extra = f'Conflicts: {name}\n'
+        if kind == 'rename':
+            extra += f'Provides: {name}\nReplaces: {name} (<< 2)\n'
+        if kind == 'file':
+            extra += f'Replaces: {name}\n'
+        if kind == 'stub':
+            extra = ''
+        packages = (stanza('app', 2, False, f'Depends: {successor}\n')
+                    + stanza(successor, 2, False, extra)
+                    + stanza('independent', 2, False))
+        if kind == 'stub':
+            packages += stanza(name, 2, False, f'Depends: {successor}\n', 'oldlibs')
+        (self.root / 'status').write_text(status)
+        (self.root / 'lists/_packages_._Packages').write_text(packages)
+        state = self.root / 'extended_states'
+        state.write_text('' if manual else f'Package: {name}\nArchitecture: amd64\nAuto-Installed: 1\n')
+        before = state.read_bytes()
+        result = self.simulate(str(self.root / 'usr/local/libexec/apt-selective-nightly'))
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual((self.root / 'status').read_text(), status)
+        self.assertNotIn(b'Selective replaced:', result.stdout)
+        return result.stdout
+
+    def test_nightly_empty_and_fallback_skip_optional_packages(self):
+        self.configure_apt()
+        (self.root / 'updates').mkdir()
+        (self.root / 'etc/apt/preferences.d').mkdir()
+        installed = self.root / 'status'
+        installed.write_text(installed.read_text().replace(
+            'Package: demo\\n', 'Package: demo\\nRecommends: desktop-extra\\n'))
+        packages = self.root / 'lists/_packages_._Packages'
+        packages.write_text('Package: desktop-extra\\nArchitecture: all\\nVersion: 1\\n'
+                            'Filename: extra.deb\\nSize: 10\\nDescription: Optional\\n\\n')
+        runner = str(self.root / 'usr/local/libexec/apt-selective-nightly')
+        for blocked in (False, True):
+            if blocked:
+                with packages.open('a') as file:
+                    file.write('Package: other\\nArchitecture: all\\nVersion: 2\\n'
+                               'Depends: unavailable\\nFilename: other.deb\\n'
+                               'Size: 10\\nDescription: Blocked\\n\\n')
+            plan = self.simulate(runner)
+            self.assertIn(b'0 upgraded, 0 newly installed, 0 to remove', plan.stdout)
+            self.assertNotIn(b'Plan:', plan.stdout)
+        result = subprocess.run([runner, '--expect', 'desktop-extra:amd64=1'],
+                                env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'Plan differs', result.stderr)
+
+    def test_nightly_abi(self):
+        plan = self.transition()
+        self.assertIn(b'Plan replacement: libdemo1:amd64 -> libdemo2:amd64', plan)
+        self.assertIn(b'2 upgraded, 1 newly installed, 1 to remove', plan)
+
+    def test_nightly_rename(self):
+        plan = self.transition('rename', manual=True, successor='new-tool')
+        self.assertIn(b'old-tool:amd64 -> new-tool:amd64 (manual)', plan)
+
+    def test_nightly_transitional(self):
+        plan = self.transition('stub', manual=True, successor='new-tool')
+        self.assertIn(b'old-tool:amd64 -> new-tool:amd64 (manual)', plan)
+        self.assertNotIn(b' remove\n', plan)
+
+    def test_file_takeover_is_not_a_rename(self):
+        plan = self.transition('file', successor='new-tool')
+        self.assertIn(b'Selective blocked: old-tool:amd64', plan)
+        self.assertIn(b'Plan: independent:amd64 2', plan)
+        self.assertNotIn(b' remove\n', plan)
+
+    def test_nightly_keeps_protected(self):
+        plan = self.transition(protected='Protected: yes\n')
+        self.assertNotIn(b' remove\n', plan)
+        self.assertIn(b'Plan: independent:amd64 2', plan)
+
+    def test_nightly_manual_abi(self):
+        plan = self.transition(manual=True)
+        self.assertIn(b'libdemo1:amd64 -> libdemo2:amd64 (manual)', plan)
+
+    def test_nightly_keeps_held(self):
+        self.assertNotIn(b' remove\n', self.transition(protected='hold'))
+
+    def test_nightly_keeps_essential(self):
+        self.assertNotIn(b' remove\n', self.transition(protected='Essential: yes\n'))
+
+    def test_nightly_rejects_unverified_manual_removal(self):
+        self.assertNotIn(b' remove\n', self.transition('file', manual=True, successor='new-tool'))
+
+    def test_nightly_unrelated_removal(self):
+        plan = self.transition(successor='unrelated')
+        self.assertIn(b'Selective blocked: libdemo1:amd64', plan)
+        self.assertNotIn(b' remove\n', plan)
+
     def test_default_install_routes_both_upgrade_commands(self):
         self.assertTrue((self.root / 'etc/apt/apt.conf.d/90selective-upgrade').is_file())
         self.assertFalse(self.systemd.exists())
@@ -283,8 +466,8 @@ Dir::Bin::solvers:: "{adapter.parent}";
         self.assertIn('OnCalendar=*-*-* 07:30:00', timer.read_text())
         helper = self.root / 'usr/local/libexec/apt-selective-upgrade'
         self.assertEqual(helper.read_bytes(), Path('apt-selective-upgrade').read_bytes())
-        self.assertNotIn('/usr/local/libexec', unit.read_text())
-        self.assertIn('ExecStart=/usr/bin/apt-get -y -c /etc/apt/apt-selective-upgrade.conf upgrade',
+        self.assertTrue((helper.parent / 'apt-selective-nightly').is_file())
+        self.assertIn('ExecStart=/usr/local/libexec/apt-selective-nightly --apply',
                       unit.read_text())
         self.install('install-unattended', 'SCHEDULE=weekly')
         self.assertIn('OnCalendar=Sun *-*-* 04:00:00', timer.read_text())

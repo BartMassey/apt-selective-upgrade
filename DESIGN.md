@@ -113,16 +113,104 @@ validates the completed solution.
 
 See [APT's EDSP protocol specification](https://github.com/Debian/apt/blob/main/doc/external-dependency-solver-protocol.md).
 
-## Scheduled and targeted upgrades
+## Scheduled replacement policy
 
-The systemd service runs `apt-get update` followed by
-`apt-get -y -c /etc/apt/apt-selective-upgrade.conf upgrade`.
-The profile selects the same external solver as interactive
-upgrades. It allows new dependencies and disables removals,
-automatic cleanup, held-package changes and unattended
-downgrades. APT refuses a transaction that would require
-confirmation for a downgrade. The preview uses the same
-profile with `-s` and the existing indexes.
+The timer refreshes APT indexes and runs
+`/usr/local/libexec/apt-selective-nightly --apply`. The runner
+uses Python APT to request a full upgrade from the installed
+EDSP adapter under its `selective-upgrade-nightly` alias.
+This mode skips the downgrade pass and makes no proposal when
+there are no upgrade targets. Both passes exclude recommended
+packages, including the stock solver fallback.
+The runner validates the resulting transaction before
+committing that same APT cache.
+The default command without `--apply` previews the decision
+without changing packages, marks or the policy journal.
+
+Every removal must map to one newly installed successor of
+the same architecture with positive priority. Two removals
+cannot claim the same successor. The runner accepts the
+following evidence.
+
+- **Rename.** The successor provides the old package by its
+  concrete name, replaces it and conflicts with or breaks the
+  installed version. A file takeover or virtual provider alone
+  is insufficient.
+- **Transitional package.** An oldlibs package redirects to
+  one hard dependency without alternatives. A normal upgrade
+  into this kind of stub can leave the stub installed. The
+  dependency inherits manual status if the old package was
+  manual.
+- **Versioned library.** Both names share a library stem and
+  source package, both belong to the libs section, and the
+  library number and package version advance. At least one
+  installed consumer must exist. Every direct hard consumer
+  must upgrade and switch its dependency to the new library.
+  This covers the ONNX Runtime 1.23 to 1.32 transition even
+  though the latter does not declare Replaces for 1.23.
+
+Manual packages remain protected by default. A unique rename
+or library migration identified ahead of solving can receive
+a temporary automatic mark in memory for the proposal. This
+exception skips upgradable, essential, protected and held
+packages. The runner restores retained manual marks, rechecks
+each actual removal and marks the successor manual before
+commit. In particular, it does not use a separate apt-mark
+operation after installing.
+
+Any unsafe removal, downgrade, hold change or broken dependency
+invalidates the proposal. The runner retries on a fresh cache
+with removals forbidden. It never requests autoremove or a
+reboot. Existing broken package state requires repair first.
+A successful transaction must pass installed-version, dependency
+and manual-transfer checks before the runner logs replacements.
+Inspect successful replacements and blocked proposals with
+
+```sh
+journalctl _UID=0 SYSLOG_IDENTIFIER=apt-selective-policy
+```
+
+The criteria are deliberately conservative. They can miss
+unusual renames. Package metadata cannot verify optional
+features, locally built programs or runtime compatibility.
+A refused transition needs inspection even when the fallback
+can install unrelated upgrades.
+
+## Unattended cleanup
+
+The EDSP protocol distinguishes `Remove` (a transaction
+action) from `Autoremove` (a future cleanup candidate).
+The adapter forwards solver3's cleanup stanzas. When APT
+reads a response, it initially treats every package as
+needed, then marks the reported candidates as unused.
+See APT's `doc/external-dependency-solver-protocol.md`
+and `EDSP::ReadResponse` in `apt-pkg/edsp.cc`.
+
+A fresh cache has no such response. In APT 3.0.4 and 3.3.9,
+`pkgDepCache::MarkRequired` skips dependency traversal
+for external solver names but returns success, so
+`pkgDepCache::Sweep` still runs. Python APT then exposes
+unmarked installed packages as `is_auto_removable`.
+Debian's unattended-upgrades compares snapshots across
+an install. A needed package that just appeared can enter
+the difference and cause a spurious cleanup request.
+
+The plugin wraps the private `get_auto_removable` reader
+when Debian instantiates its plugins. The public postrun
+callback comes too late. At each snapshot, it finishes an
+empty Python APT action group with `APT::Solver` temporarily
+set to `3.0`. That invokes libapt's standard mark and sweep
+on the current cache, including its kernel and root rules.
+No dependency solution is requested. The plugin restores
+the process setting in a finally block before the original
+reader runs, even if the calculation fails. There is no
+persistent solver change and no package mark is written.
+
+The workaround is specific to Debian's unattended-upgrades
+process. Other Python APT clients inspecting a fresh cache
+with an external solver can still encounter the same issue.
+
+## Other upgrade paths
 
 Debian's unattended-upgrades program selects packages with
 Python APT and commits its own transaction. It does not issue
@@ -160,8 +248,8 @@ continue to use stock resolution.
   back and upgrade compatible candidates. It does not search
   every possible subset.
 
-- A package marked automatic can be downgraded even if it is an application,
-  and a manually marked library is protected. This is intentional.
+- Interactive upgrades can downgrade automatic dependencies.
+  The scheduled runner forbids all downgrades.
 
 - This is not a general release migration or a tool that selects every
   possible version newer than the installed version when that version is

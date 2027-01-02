@@ -11,4 +11,4 @@ Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 ExecStart=/usr/bin/apt-get -o Acquire::Retries=3 --error-on=any update
-ExecStart=/usr/bin/apt-get -y -c /etc/apt/apt-selective-upgrade.conf upgrade
+ExecStart=/usr/local/libexec/apt-selective-nightly --apply
